@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         斯诺克大师 · 高级瞄准与走位辅助线
 // @namespace    snooker-aim-assistant
-// @version      1.9.23
+// @version      1.9.59
 // @description  母球落位预测精度深度升级(整合snk-core同源内核live物理参数直连/core.getPower与core.getTip输入对齐及0.5圆盘截断/消除仰角残留/同步影子仿真直出零人为截断/二次碰球尾段续接/空台多库引擎全行程/出杆瞬间as-struck复核)、目标球吃库反弹折线改为随当前力度动态伸缩(终点=该力度下的真实停点，与母球吃库蓝线同一观感口径/按力度行程预算截断)、在 147master.cn 整合原生V3物理引擎，提供笔直瞄准延长线、官方微物理引擎母球走位预测弧线(拉杆/跟杆/划弧)、吃库反弹线、母球碰后走位预测引擎重大精度升级(修复微模拟器连续接触提早截断母球走位Bug/0ms瞬时动力学模型重构/切角能量守恒与薄球切向动能无损保留/低杆逆旋强滑移反推模型/四库级连续弹性反弹)、控制面板展开交互核心重构(彻底修复电脑端Chrome浏览器单击加号圆圈时pointerup与click双重竞态瞬间相互抵消导致点击无反应Bug/全端手势防抖锁)、信息浮标原生DOM单层悬浮胶囊(彻底消除Canvas影子重影与跨窗口/Iframe残留遮挡Bug，离开球桌/对局结束/大厅/结算即刻物理销毁，跨文档穿透单例守护确保新对局浮标绝不被旧浮标重叠遮挡)、两阶段独立动态擦除算法(出杆母球飞行阶段白线平滑吞噬/绿线100%完整保留；撞击后绿线平滑吞噬；基于空间欧氏距离精准锁定目标球/彻底根除多红球同色覆盖导致白绿线瞬间消失Bug)、纯净天蓝走位预测线(彻底移除终点白色假想球圆圈)、全台静止瞬间零延迟消隐(彻底删除600ms后置等待/母球停稳瞬间白色落位线即刻清空交接新一杆)、独占击球走位物理保护锁_shotMotionLocked(全台母球未停绝对不退出走位渲染)、绿色瞄准线单向走完终结机制(目标球走完瞄准线或未进袋弹库后立即彻底消失/弹库后绝不再绘制任何轨迹残线)、两杆交接快照深度隔离、低杆真实滑动摩擦阻力模型校准、贴库与亨得利半贴库双平行线擦角检测、死局全自动破局、强化入袋动力学与防停球力度补偿、每日挑战自动化击球、单指双击显隐控制面板、母球摔袋预警与最佳出杆力度推荐
 // @author       assistant
 // @match        *://147master.cn/*
@@ -25,7 +25,7 @@
     window[INSTANCE_KEY] = true;
   } catch (_) {}
 
-  const SCRIPT_VERSION = '1.9.23';
+  const SCRIPT_VERSION = '1.9.59';
 
   /* ================================================================== */
   /* 配置                                                                */
@@ -86,6 +86,31 @@
     cuePostTrajectoryColor: 'rgba(255, 255, 255, 0.95)', // 与白色母球瞄准线保持一致
     cuePostTrajectoryWidthPx: 1.6,
     showGhostStopPosition: true,
+    // 本次出杆后所有因球-球碰撞获得运动的球的轨迹（按球体本身颜色着色；黑球配深炭黑+极细浅灰描边）
+    showHitBallTrajectory: true,
+    hitBallTrajectoryColor: '#ff8c33',
+    hitBallKindColors: {
+      red: '#ff4d4f',
+      yellow: '#ffd84d',
+      green: '#2ecc71',
+      brown: '#b87333',
+      blue: '#3b82f6',
+      pink: '#ff7eb6',
+      black: '#1e1e1e',
+    },
+    hitBallBlackOutlineColor: 'rgba(220, 226, 222, 0.72)',
+    hitBallPalette: [
+      '#ff8c33', // 亮橙
+      '#ffd84d', // 亮黄
+      '#ff5ccd', // 洋红
+      '#b388ff', // 紫罗兰
+      '#ff7a7a', // 珊瑚粉
+      '#ffb74d', // 琥珀金
+      '#f48fb1', // 樱花粉
+      '#e6ee9c', // 暖柠黄
+    ],
+    // 0 = 不限制；实现里保留 24 颗硬上限，避免异常数据拖垮绘制
+    hitBallMaxCount: 0,
 
     // 物理常数（完全对齐 147master 原生 V3 物理引擎）
     maxCuePowerMmS: 7000,
@@ -180,6 +205,7 @@
     'showCuePostTrajectory',
     'showCushionRebound',
     'showObjectRebound',
+    'showHitBallTrajectory',
     'showHudPill',
     'showDebug',
     'powerLockEnabled',
@@ -216,7 +242,6 @@
     _configVersion++;
     _lastRenderKey = null;
     _forceShowUntil = performance.now() + 1200;
-    if (typeof mobileDock !== 'undefined' && mobileDock.ensure) mobileDock.ensure();
   }
 
   loadToggles();
@@ -287,19 +312,25 @@
     return Math.hypot(p.x - (a.x + abx * t), p.y - (a.y + aby * t));
   }
 
-  function safeGet(fn, fallback) {
-    try {
-      return fn();
-    } catch (err) {
-      devLog('warn', 'safeGet 捕获异常:', err);
-      return fallback;
-    }
-  }
-
   function devLog(level, ...args) {
     if (CONFIG.showDebug) {
       (console[level] || console.log).call(console, '[aim-assistant]', ...args);
     }
+  }
+
+  function resolveHitBallColor(kindOrIndex, fallbackIndex = 0) {
+    if (typeof kindOrIndex === 'string' && kindOrIndex) {
+      const key = kindOrIndex.toLowerCase();
+      if (CONFIG.hitBallKindColors && CONFIG.hitBallKindColors[key]) {
+        return CONFIG.hitBallKindColors[key];
+      }
+    }
+    const palette = Array.isArray(CONFIG.hitBallPalette) && CONFIG.hitBallPalette.length
+      ? CONFIG.hitBallPalette
+      : [CONFIG.hitBallTrajectoryColor || '#ff8c33'];
+    const rawIdx = typeof kindOrIndex === 'number' ? kindOrIndex : fallbackIndex;
+    const idx = Math.max(0, Number(rawIdx) || 0) % palette.length;
+    return palette[idx];
   }
 
   function polylineLength(pts) {
@@ -591,6 +622,25 @@
     }
   }
 
+  function cleanAllOrphanOverlays(keepActive = false) {
+    const wins = collectCandidateWindows();
+    for (const win of wins) {
+      try {
+        if (!win || !win.document) continue;
+        const canvases = win.document.querySelectorAll('#snooker-aim-overlay');
+        for (const el of canvases) {
+          if (!keepActive || (typeof overlay !== 'undefined' && el !== overlay.canvas)) {
+            try {
+              const ctx = el.getContext && el.getContext('2d');
+              if (ctx) ctx.clearRect(0, 0, el.width || 0, el.height || 0);
+            } catch (_) {}
+            el.remove();
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
   /* ================================================================== */
   /* 【途径 1】 原生 Web Worker 拦截与动力学折线同步桥梁                   */
   /* ================================================================== */
@@ -741,13 +791,31 @@
 
           (0, eval)(src.slice(0, idx) + 'window.__snkAimLoad = load;\n})();');
           const loader = window.__snkAimLoad;
+          try { delete window.__snkAimLoad; } catch (_) {}
           if (typeof loader !== 'function') throw new Error('loader 提取失败');
 
-          const rt = loader(68);
+          const resolveMod = (fallbackId, exportKey) => {
+            try {
+              const m = loader(fallbackId);
+              if (m && typeof m[exportKey] === 'function') return m;
+            } catch (_) {}
+            for (let mid = 0; mid < 200; mid++) {
+              if (mid === fallbackId) continue;
+              try {
+                const m = loader(mid);
+                if (m && typeof m[exportKey] === 'function') return m;
+              } catch (_) {}
+            }
+            return null;
+          };
+          this.resolveMod = resolveMod;
+
+          const rt = resolveMod(68, 'simulateShot');
           if (!rt || typeof rt.simulateShot !== 'function') throw new Error('simulateShot 缺失');
           this.fn = rt.simulateShot;
+          this._runtimeMod = rt;
 
-          const payloadMod = loader(2);
+          const payloadMod = resolveMod(2, 'createShotRuntimePayload');
           this.__payload = (payloadMod && typeof payloadMod.createShotRuntimePayload === 'function') ? payloadMod : null;
 
           // 恢复页面原有的 Snooker* 全局，清掉本次 eval 临时注入的
@@ -824,7 +892,9 @@
       let params = null;
       try {
         if (typeof loader === 'function') {
-          const PE = loader(69);
+          const PE = (typeof this.resolveMod === 'function')
+            ? this.resolveMod(69, 'createPhysicsEngine')
+            : loader(69);
           if (PE && typeof PE.createPhysicsEngine === 'function') {
             params = PE.createPhysicsEngine(opts).params;
           }
@@ -952,8 +1022,7 @@
          window.GAME_CLIENT_CONFIG.physics.settings.tableBoundaryId) ||
         'local-table-892b5cb90e552ac1a09f-pockets-v2';
 
-      const exact = this.compatibleWorkerPayload(state, shot, boundary);
-      if (exact) return exact;
+      // v1.9.32：始终使用当前帧精确球位与出杆参数，不再整包复用存在 1.8°/4%/0.08 容差的旧 Worker 载荷
 
       const payloadObj = {
         tableBoundaryId: boundary,
@@ -1002,12 +1071,27 @@
       const hit = events.find((e) => e.type === 'ball-hit-ball' &&
         (e.ballAId === cueId || e.ballBId === cueId));
 
+      const extractLastBalls = () => {
+        const lf = frames.length ? frames[frames.length - 1] : null;
+        if (!lf || !Array.isArray(lf.balls)) return [];
+        return lf.balls
+          .filter((b) => b && b.pos && Number.isFinite(b.pos.x) && Number.isFinite(b.pos.y))
+          .map((b) => ({
+            id: b.id,
+            kind: b.kind,
+            potted: Boolean(b.potted),
+            pos: { x: b.pos.x, y: b.pos.y },
+          }));
+      };
+
       if (!hit) {
         return {
           hit: false,
           targetId: null,
           targetPath: [],
           cuePath: [],
+          movedBallPaths: [],
+          lastBalls: extractLastBalls(),
           potted: false,
           cuePotted: false,
           simMs: this.simMs,
@@ -1029,26 +1113,85 @@
       const nextT = cueNext ? (Number(cueNext.t) || 0) : Infinity;
       const nextBallId = cueNext ? (cueNext.ballAId === cueId ? cueNext.ballBId : cueNext.ballAId) : null;
 
-      const sample = (id, minStep, fromT, toT) => {
+      // v1.9.42：严格收紧全过程落袋判定（仅认可真实落袋事件 / 帧内 b.potted===true / 彩球在袋口附近单帧复位瞬移），
+      // 彻底杜绝擦碰袋口/袋嘴/袋边事件被宽泛字符串匹配误判为已进袋。
+      const initPottedIds = new Set(
+        (payload.balls || []).filter((b) => b && b.potted && b.id != null).map((b) => String(b.id))
+      );
+      const ballKindById = new Map();
+      for (const pb of (payload.balls || [])) {
+        if (pb && pb.id != null && pb.kind != null) ballKindById.set(String(pb.id), String(pb.kind));
+      }
+      const COLOR_KINDS_SET = new Set(['yellow', 'green', 'brown', 'blue', 'pink', 'black']);
+      const isNearPocketZone = (pt) => {
+        if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return false;
+        const ax = Math.abs(pt.x);
+        const ay = Math.abs(pt.y);
+        // 四角底/顶袋附近（距角袋口约 <190mm）或两中袋附近（距中袋口约 <180mm）
+        return (ax > 1580 && ay > 680) || (ax < 180 && ay > 720);
+      };
+      const NON_POT_EVENT_RE = /(hit|jaw|rail|rim|lip|mouth|cushion|bounce|contact|near|zone|attempt|miss|reject|knuckle)/;
+      const POT_EVENT_RE = /(^|[-_])(potted|pot|pocketed)($|[-_])/;
+      const pottedIdsSet = new Set();
+      for (const e of events) {
+        if (!e || !e.type) continue;
+        const tStr = String(e.type).toLowerCase();
+        if (!NON_POT_EVENT_RE.test(tStr) && POT_EVENT_RE.test(tStr)) {
+          const bid = e.ballId ?? e.ballAId ?? e.ballBId;
+          if (bid != null && !initPottedIds.has(String(bid))) pottedIdsSet.add(String(bid));
+        }
+      }
+      const prevPosById = new Map();
+      for (const f of frames) {
+        for (const b of (f.balls || [])) {
+          if (!b || b.id == null) continue;
+          const idStr = String(b.id);
+          if (initPottedIds.has(idStr)) continue;
+          if (b.potted) {
+            pottedIdsSet.add(idStr);
+          } else if (b.pos && Number.isFinite(b.pos.x) && Number.isFinite(b.pos.y)) {
+            const prev = prevPosById.get(idStr);
+            const bKind = (b.kind != null) ? String(b.kind) : (ballKindById.get(idStr) || '');
+            // 仅限彩球在袋口区域发生 > 220mm 的非物理单帧瞬移（彩球进袋后被引擎直接复位回置球点）
+            if (prev && idStr !== String(cueId) && COLOR_KINDS_SET.has(bKind) &&
+                isNearPocketZone(prev) && Math.hypot(b.pos.x - prev.x, b.pos.y - prev.y) > 220) {
+              pottedIdsSet.add(idStr);
+            }
+            prevPosById.set(idStr, { x: b.pos.x, y: b.pos.y });
+          }
+        }
+      }
+
+      const sample = (id, minStep, fromT, toT, stopOnPot = false) => {
         const pts = [];
         let last = null;
+        let prevRaw = null;
+        const sKind = ballKindById.get(String(id)) || '';
+        const canRespotTeleport = COLOR_KINDS_SET.has(sKind);
         for (const f of frames) {
           if (f.t + 1e-6 < fromT) continue;
           if (Number.isFinite(toT) && f.t > toT + 1e-6) break;
           const b = at(f, id);
           if (!b || !b.pos) continue;
           const p = { x: b.pos.x, y: b.pos.y };
+          // 防止彩球落袋后瞬移回置球点把 targetPath 拉回台面
+          if (stopOnPot && canRespotTeleport && prevRaw &&
+              isNearPocketZone(prevRaw) && Math.hypot(p.x - prevRaw.x, p.y - prevRaw.y) > 220) break;
+          prevRaw = p;
           if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= minStep) { pts.push(p); last = p; }
+          if (stopOnPot && b.potted) break;
         }
         return pts;
       };
 
-      const targetPath = sample(targetId, 6, 0);
-      let cuePath = sample(cueId, 5, hitT, nextT);
-      const cuePathAfterNext = Number.isFinite(nextT) ? sample(cueId, 5, hitT) : cuePath.slice();
+      const targetPath = sample(targetId, 6, 0, Infinity, true);
+      let cuePath = sample(cueId, 5, hitT, nextT, false);
+      const cuePathAfterNext = Number.isFinite(nextT) ? sample(cueId, 5, hitT, Infinity, false) : cuePath.slice();
       const lastFrame = frames[frames.length - 1];
       const tb = lastFrame ? at(lastFrame, targetId) : null;
       const cb = lastFrame ? at(lastFrame, cueId) : null;
+      const targetPotted = Boolean((tb && tb.potted) || pottedIdsSet.has(String(targetId)));
+      const cuePotted = Boolean((cb && cb.potted) || pottedIdsSet.has(String(cueId)));
       const cueEnd = (cb && cb.pos && Number.isFinite(cb.pos.x) && Number.isFinite(cb.pos.y))
         ? { x: cb.pos.x, y: cb.pos.y } : null;
 
@@ -1066,7 +1209,7 @@
         }
       }
 
-      if (tb && tb.pos && !tb.potted &&
+      if (tb && tb.pos && !targetPotted &&
           Number.isFinite(tb.pos.x) && Number.isFinite(tb.pos.y)) {
         const lastTarget = targetPath[targetPath.length - 1];
         if (!lastTarget || Math.hypot(tb.pos.x - lastTarget.x, tb.pos.y - lastTarget.y) > 0.01) {
@@ -1092,6 +1235,50 @@
           targetPathAfterRail.push({ x: tb.pos.x, y: tb.pos.y });
         }
       }
+
+      // 本次出杆后所有因球-球碰撞获得运动的球（母球由白色辅助线负责，这里排除）：
+      // 每颗球取最早一次碰撞时刻，从该时刻采样到真实停点，覆盖直接撞击与级联散球。
+      const movedBallPaths = [];
+      try {
+        const firstHitT = new Map();
+        for (const e of events) {
+          if (!e || e.type !== 'ball-hit-ball') continue;
+          const t = Number(e.t);
+          if (!Number.isFinite(t)) continue;
+          for (const rawId of [e.ballAId, e.ballBId]) {
+            if (rawId == null || String(rawId) === String(cueId)) continue;
+            const key = String(rawId);
+            const prev = firstHitT.get(key);
+            if (!prev || t < prev.t) firstHitT.set(key, { id: rawId, t });
+          }
+        }
+        const kindById = new Map();
+        for (const pb of (payload.balls || [])) {
+          if (pb && pb.id != null && pb.kind != null) kindById.set(String(pb.id), String(pb.kind));
+        }
+        const ordered = [...firstHitT.values()].sort((a, b) => a.t - b.t);
+        for (const item of ordered) {
+          const id = item.id;
+          const path = sample(id, 6, item.t);
+          if (path.length < 2) continue;
+          const lb = lastFrame ? at(lastFrame, id) : null;
+          if (lb && lb.pos && !lb.potted &&
+              Number.isFinite(lb.pos.x) && Number.isFinite(lb.pos.y)) {
+            const lastPt = path[path.length - 1];
+            if (!lastPt || Math.hypot(lb.pos.x - lastPt.x, lb.pos.y - lastPt.y) > 0.01) {
+              path.push({ x: lb.pos.x, y: lb.pos.y });
+            }
+          }
+          const ballKind = (lb && lb.kind != null) ? String(lb.kind) : (kindById.get(String(id)) || null);
+          movedBallPaths.push({
+            id,
+            kind: ballKind,
+            t: item.t,
+            potted: Boolean(lb && lb.potted),
+            path,
+          });
+        }
+      } catch (_) {}
 
       // v1.9.17（复用 snk-core 3.9.38）：引擎参数与游戏内核同源(fromLive)时，输出即为真实物理轨迹，
       // 严禁再乘经验截断系数 CALIB_RATIOS 造成人为偏短；仅在非 live 回退模式下保留经验定标。
@@ -1135,10 +1322,13 @@
         cuePathAfterNext,
         cueEnd,
         fromLive: isLiveParams,
-        potted: Boolean(tb && tb.potted),
-        cuePotted: Boolean(cb && cb.potted),
+        potted: targetPotted,
+        cuePotted,
+        pottedBallIds: [...pottedIdsSet],
         cueNextBallId: nextBallId,
         cueNextT: Number.isFinite(nextT) ? nextT : null,
+        movedBallPaths,
+        lastBalls: extractLastBalls(),
         contactT: hitT,
         simMs: this.simMs,
         frames: frames.length,
@@ -1158,8 +1348,8 @@
       }
       if (this.status === 'idle') this.load();
       if (this.status !== 'ready') return null;
-      const Runtime = this.loadModule ? this.loadModule(68) : null;
-      const mod = this.loadModule ? this.loadModule(67) : null;
+      const Runtime = this._runtimeMod || (this.resolveMod ? this.resolveMod(68, 'startShot') : (this.loadModule ? this.loadModule(68) : null));
+      const mod = this._reboundMod || (this.resolveMod ? (this._reboundMod = this.resolveMod(67, 'createReboundInput')) : (this.loadModule ? this.loadModule(67) : null));
       if (!Runtime || typeof Runtime.startShot !== 'function' ||
           !mod || typeof mod.createReboundInput !== 'function') {
         return null;
@@ -1273,6 +1463,12 @@
       if (this._shadowKey === key && this._shadowResult) {
         return this._shadowResult;
       }
+      // 高频拖动且上次仿真耗时超过帧预算(18ms)时自动降级到异步通道，避免持续掉帧
+      const now = performance.now();
+      if (this.simMs > 18 && this._lastShadowAt && (now - this._lastShadowAt) < 80) {
+        return this.get(key, factory, contextInfo);
+      }
+      this._lastShadowAt = now;
       try {
         const res = this.run(factory());
         this._shadowKey = key;
@@ -1474,6 +1670,9 @@
           this.key = pendingKey;
           this.result = result;
           this.resultContext = ctxNow;
+          // 异步结果就绪后立即失效脏缓存，确保下一帧刷新辅助线与浮标进袋颜色
+          _lastGeomKey = null;
+          _lastRenderKey = null;
         } catch (err) {
           this.error = String((err && err.message) || err);
           this.status = 'failed';
@@ -1595,19 +1794,34 @@
     try {
       const candidateSelectors = [
         '[class*="mask"]', '[class*="backdrop"]', '[class*="dimmer"]',
-        '[class*="modal-bg"]', '[class*="dialog-bg"]', '[id*="mask"]', '[id*="backdrop"]',
-        'div, section'
+        '[class*="modal"]', '[class*="dialog"]', '[id*="mask"]', '[id*="backdrop"]'
       ].join(', ');
 
-      const elements = doc.querySelectorAll(candidateSelectors);
+      // 只扫描高概率遮罩元素与 body 直接子容器，避免遍历整棵 DOM 树所有 div/section
+      const seen = new Set();
+      const elements = [];
+      const addEl = (el) => {
+        if (!el || el.nodeType !== 1 || seen.has(el)) return;
+        seen.add(el);
+        elements.push(el);
+      };
+      const matched = doc.querySelectorAll(candidateSelectors);
+      for (let i = 0; i < matched.length; i++) addEl(matched[i]);
+      if (doc.body && doc.body.children) {
+        for (let i = 0; i < doc.body.children.length; i++) addEl(doc.body.children[i]);
+      }
+
+      const minW = winW * 0.45;
+      const minH = winH * 0.45;
       for (let i = 0; i < elements.length; i++) {
         const el = elements[i];
-        if (el.id === 'snooker-aim-panel' || el.id === 'snooker-aim-overlay') continue;
+        if (el.id === 'snooker-aim-panel' || el.id === 'snooker-aim-overlay' ||
+            el.id === 'snooker-aim-hud-pill' || el.id === 'snooker-aim-power-lock') continue;
         if (el.closest && el.closest('#snooker-aim-panel')) continue;
 
         const rect = el.getBoundingClientRect();
         // 必须覆盖大面积屏幕 (至少 45% 宽高)
-        if (rect.width < winW * 0.45 || rect.height < winH * 0.45) continue;
+        if (rect.width < minW || rect.height < minH) continue;
 
         const st = win.getComputedStyle(el);
         if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.1) continue;
@@ -1809,29 +2023,38 @@
   }
 
   /**
-   * 大厅主界面专属判定（DOM 结构，最可靠）：
-   * #app > section#product-lobby-home.home 可见，且 .mode-nav 下正好有 3 个 data-game 按钮。
-   * 同时排除游戏路由 iframe 与 threeGame，避免大厅壳层和实际对局页混淆。
+   * 大厅主界面专属判定（v1.9.50 修复 SPA 返回大厅残留 threeGame / 隐藏 iframe 导致误判）：
+   * 只要 #product-lobby-home 在视口中真实可见，且不存在真实可见的 #product-route-frame，即无条件判定在大厅。
    */
   function isLobbyHomeScreen() {
     const now = performance.now();
-    if (now - _lobbyHomeCheckTime < 200) return _lobbyHomeCheckCache;
+    if (now - _lobbyHomeCheckTime < 120) return _lobbyHomeCheckCache;
     _lobbyHomeCheckTime = now;
+
+    const isElemActuallyVisible = (el, win, minW = 40, minH = 40) => {
+      if (!el || !el.isConnected) return false;
+      if (el.getClientRects().length === 0) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < minW || rect.height < minH) return false;
+      try {
+        const st = win && win.getComputedStyle ? win.getComputedStyle(el) : null;
+        if (st) {
+          if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.1) return false;
+        }
+      } catch (_) {}
+      return true;
+    };
 
     const checkDoc = (doc, win) => {
       try {
         if (!doc || !doc.body) return false;
-        const app = doc.getElementById('app');
-        const home = doc.querySelector('#app > section#product-lobby-home.home');
-        if (!app || !home) return false;
-        if (home.getClientRects().length === 0) return false;
-        const modes = doc.querySelectorAll('#product-lobby-home .mode-nav button[data-game]');
-        if (modes.length !== 3) return false;
-        const games = [];
-        for (let i = 0; i < modes.length; i++) games.push(String(modes[i].getAttribute('data-game')));
-        if (games.indexOf('0') < 0 || games.indexOf('1') < 0 || games.indexOf('2') < 0) return false;
-        if (doc.getElementById('product-route-frame')) return false;
-        if (win && win.threeGame) return false;
+        const home = doc.querySelector('#app > section#product-lobby-home.home, section#product-lobby-home, #product-lobby-home');
+        if (!isElemActuallyVisible(home, win, 100, 100)) return false;
+        const modes = home.querySelectorAll('.mode-nav button[data-game], button[data-game]');
+        if (modes.length < 2) return false;
+        // 仅当对局路由 iframe 真实可见并覆盖在屏幕上时，才视为仍在房间内；隐藏/残存节点不阻断大厅判定
+        const routeFrame = doc.getElementById('product-route-frame');
+        if (routeFrame && isElemActuallyVisible(routeFrame, win, 120, 120)) return false;
         return true;
       } catch (_) {
         return false;
@@ -2020,21 +2243,6 @@
     return 1 - (1 - CONFIG.maxTipSpeedRetention) * norm * norm;
   }
 
-  function tipDescriptor(tip) {
-    const x = Number(tip && tip.x) || 0;
-    const y = Number(tip && tip.y) || 0;
-    const dz = CONFIG.tipDeadzone;
-    const parts = [];
-    if (Math.abs(x) >= dz) parts.push((x > 0 ? '右塞' : '左塞') + Math.round(Math.abs(x) / CONFIG.maxTipOffsetRatio * 100) + '%');
-    if (Math.abs(y) >= dz) parts.push((y > 0 ? '高杆' : '低杆') + Math.round(Math.abs(y) / CONFIG.maxTipOffsetRatio * 100) + '%');
-    return {
-      x, y,
-      norm: Math.min(1, Math.hypot(x, y) / CONFIG.maxTipOffsetRatio),
-      hasSpin: parts.length > 0,
-      label: parts.length ? parts.join('+') : '中杆无塞',
-    };
-  }
-
   function formatTipEnglish(tip) {
     if (!tip) return '中杆';
     const sx = Number(tip.x) || 0;
@@ -2050,6 +2258,17 @@
     try {
       const tg = getGameGlobal('threeGame');
       if (tg && tg.core) return tg.core;
+      const sp = getGameGlobal('SnookerProduct');
+      if (sp) {
+        if (sp.threeGame && sp.threeGame.core) return sp.threeGame.core;
+        if (sp.core && typeof sp.core.getState === 'function') return sp.core;
+        if (sp.practice && typeof sp.practice.getState === 'function') return sp.practice;
+      }
+      const spl = getGameGlobal('SnookerProductLite');
+      if (spl) {
+        if (spl.core && typeof spl.core.getState === 'function') return spl.core;
+        if (spl.practice && typeof spl.practice.getState === 'function') return spl.practice;
+      }
     } catch (_) {}
     return capturedCore || null;
   }
@@ -2118,7 +2337,6 @@
     return 0;
   }
 
-  let _turnPowerActive = false;
   let _settledRawPower = null;
   let _turnHasInteracted = false;
   // 出杆瞬间游戏可能把 state.power 清零；这里记录最近一次玩家/脚本实际设置的力度。
@@ -2166,7 +2384,6 @@
   }
 
   function resetTurnPowerState() {
-    _turnPowerActive = false;
     _settledRawPower = null;
     _turnHasInteracted = false;
     _lastShotPowerForTurn = null;
@@ -2209,16 +2426,29 @@
   let _powerLockUi = null;
   const _powerLockPatchedCores = new WeakSet();
 
-  // 每日挑战自动化是否处于进行中（进行中强制隐藏力度锁定滑条）
+  // 每日挑战自动化（单关连打 / 多关连打）是否处于进行中。
+  // 进行中即使面板勾选了“出杆力度锁定”，也必须隐藏滑动条并禁用锁定出杆。
+  // 仅在自动化真的在跑（击球引擎运行 / 领取 / 跳转下一关）时算进行中；
+  // 手动进入每日挑战房但未启动自动化时不算，方便玩家自己出杆。
+  let _dailyAutoActiveAt = -1e9;
+  let _dailyAutoActiveValue = false;
   function isDailyChallengeAutoActive() {
+    const now = performance.now();
+    if (now - _dailyAutoActiveAt < 500) return _dailyAutoActiveValue;
+    _dailyAutoActiveAt = now;
+    let active = false;
     try {
-      if (typeof DailyChallengeEngine !== 'undefined' && DailyChallengeEngine && DailyChallengeEngine.running) return true;
-      if (typeof DailyRunner !== 'undefined' && DailyRunner) {
-        const phase = DailyRunner.phase;
-        if (phase === 'playing' || phase === 'claiming' || phase === 'advancing') return true;
+      if (typeof AutoPlayAI !== 'undefined' && AutoPlayAI && AutoPlayAI.running) {
+        active = true;
+      } else if (typeof DailyChallengeEngine !== 'undefined' && DailyChallengeEngine && DailyChallengeEngine.running) {
+        active = true;
+      } else if (typeof DailyRunner !== 'undefined' && DailyRunner) {
+        const phase = String(DailyRunner.phase || '');
+        if (phase === 'claiming' || phase === 'advancing') active = true;
       }
     } catch (_) {}
-    return false;
+    _dailyAutoActiveValue = active;
+    return active;
   }
 
   const powerLock = {
@@ -2227,6 +2457,7 @@
     _autoBypassUntil: 0,
     _dragging: false,
     isTableVisible: false,
+    _roomMode: 'lobby',
 
     loadValue() {
       let value = Number(CONFIG.powerLockValue);
@@ -2254,7 +2485,7 @@
     isAutoBypass() {
       if (this._autoBypassUntil > performance.now()) return true;
       try {
-        if (DailyChallengeEngine && DailyChallengeEngine.running) return true;
+        if (typeof isDailyChallengeAutoActive === 'function' && isDailyChallengeAutoActive()) return true;
       } catch (_) {}
       return false;
     },
@@ -2318,7 +2549,6 @@
         // 保留上一杆的真实力度基准，避免关闭锁定时把游戏回填的残留力度
         // 误判成新一杆蓄力；只重置交互标志。
         _turnHasInteracted = false;
-        _turnPowerActive = false;
         showToast('已关闭出杆力度锁定，恢复游戏原始力度', 1500);
       } else {
         this.ensureUI();
@@ -2384,13 +2614,27 @@
       } catch (_) {}
     },
 
-    updateVisibility(visible) {
+    updateVisibility(visible, roomMode) {
       // 跨窗口/跨标签页时 CONFIG 可能已被其它实例更新，这里每帧同步开关状态。
       this.enabled = Boolean(CONFIG.powerLockEnabled);
-      // 大厅主界面与每日挑战自动化进行中强制不显示力度锁定滑条（即使面板中已勾选）
+      if (typeof roomMode === 'string' && roomMode) {
+        this._roomMode = roomMode;
+      } else if (roomMode && typeof roomMode.mode === 'string' && roomMode.mode) {
+        this._roomMode = roomMode.mode;
+      }
+      // 滑动条只在练球房 / 好友对战 / 排名赛，以及未在自动化的每日挑战房显示。
+      // 大厅、结算、加载、普通对局与自动化每日挑战期间一律隐藏。
       const lobbyHome = typeof isLobbyHomeScreen === 'function' ? isLobbyHomeScreen() : false;
       const dailyActive = typeof isDailyChallengeAutoActive === 'function' ? isDailyChallengeAutoActive() : false;
-      this.isTableVisible = Boolean(visible) && !lobbyHome && !dailyActive;
+      let inDailyRoom = false;
+      try {
+        inDailyRoom = Boolean(typeof detectDailyChallengeRoom === 'function' && detectDailyChallengeRoom());
+      } catch (_) {}
+      const allowedRoom = this._roomMode === 'practice' ||
+        this._roomMode === 'friend' ||
+        this._roomMode === 'ranked' ||
+        inDailyRoom;
+      this.isTableVisible = Boolean(visible) && !lobbyHome && !dailyActive && allowedRoom;
       if (!this.enabled || !this.isTableVisible) {
         if (_powerLockUi && _powerLockUi.root) _powerLockUi.root.style.display = 'none';
         return;
@@ -2653,6 +2897,8 @@
         if (!btn) return;
         // 直接在 pointerdown 执行加减，避免小按钮上 click 合成失败导致点击无反应。
         btn.addEventListener('pointerdown', (e) => {
+          if (e.button != null && e.button !== 0) return;
+          e.preventDefault();
           e.stopPropagation();
           this.setValue(this.value + delta);
         });
@@ -2791,13 +3037,11 @@
 
     const raw = extractRawStatePower(state);
     if (raw == null || raw <= 0) {
-      _turnPowerActive = false;
       return 0;
     }
 
     // 首次进入球桌 / 重置后没有历史基准：按真实力度处理。
     if (_settledRawPower === null) {
-      _turnPowerActive = true;
       return clamp(raw, 0, 100);
     }
 
@@ -2806,11 +3050,9 @@
     // 力度显示按整数百分比使用，留 1% 容差吸收游戏回填时的四舍五入差异。
     if (!_turnHasInteracted) {
       if (Math.abs(raw - _settledRawPower) < 1.0) {
-        _turnPowerActive = false;
         return 0;
       }
       _turnHasInteracted = true;
-      _turnPowerActive = true;
     }
 
     return clamp(raw, 0, 100);
@@ -2820,8 +3062,6 @@
   /* 击球与运动状态检测                                                  */
   /* ================================================================== */
 
-  let _lastCuePos = null;
-  let _cueMoveCount = 0;
   let _shotHiddenSince = 0;
   let _forceShowUntil = 0;
   let _wasInShot = false;
@@ -3101,12 +3341,17 @@
   }
 
   function readState() {
-    if (isLobbyMenuVisible()) {
+    // 大厅主界面 DOM 判定最高优先；但进入练球房/对局房后，页面带有「练球房 / 返回大厅」等按钮文本，
+    // 必须先检测 isPlayableTableState(raw) 给予可玩台面最高通行权，与主循环 frame() 保持一致！
+    if (isLobbyHomeScreen()) {
       return null;
     }
     const raw = extractRawState();
     if (!raw) return null;
-    if (isSettlementOrGameOverScreen(raw)) {
+    if (isPlayableTableState(raw)) {
+      return raw;
+    }
+    if (isLobbyMenuVisible() || isSettlementOrGameOverScreen(raw)) {
       return null;
     }
     return raw;
@@ -3283,6 +3528,135 @@
     }
   }
 
+  /**
+   * 每日挑战智能力度校准：
+   * 1) 确保目标球行程预算至少覆盖到袋口（+150mm 扎实落袋余量），保证绿色瞄准线延伸至袋口；
+   * 2) 若官方引擎 engineSim 已就绪，闭环验算进袋结果，不足时自动步进提升力度。
+   */
+  function ensureDailyPotPower(cuePos, contactG, ballPos, effectiveTarget, cueDir, basePower, state, targetBallId, runEngineCheck = false) {
+    const sCue = V.dist(cuePos, contactG);
+    const distObjToPk = V.dist(ballPos, effectiveTarget);
+    const objDir = V.norm(V.sub(effectiveTarget, ballPos));
+    const cosCut = clamp(V.dot(cueDir, objDir), 0.08, 1);
+    const tipZero = { x: 0, y: 0 };
+
+    // 二分查找能使目标球行程 >= distObjToPk + 150mm 的最低力度
+    const neededReach = distObjToPk + 150;
+    let lo = 20, hi = 100, minReachPower = 100;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const reach = computeTargetTravelBudgetMm(mid, tipZero, 0, sCue, cosCut);
+      if (reach >= neededReach) {
+        minReachPower = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+
+    let power = clamp(Math.max(Math.round(Number(basePower) || 22), minReachPower), 22, 100);
+
+    // 官方引擎闭环验算：确保在真实物理仿真下目标球进袋（且绿线足以到袋）
+    if (runEngineCheck && state && engineSim.status === 'ready' && engineSim.fn) {
+      let bestPottedPower = null;
+      let trialPower = power;
+      for (let step = 0; step < 5; step++) {
+        try {
+          const pl = engineSim.buildPayload(state, {
+            direction: cueDir,
+            power: trialPower,
+            tip: tipZero,
+            verticalAngle: 0,
+          });
+          const res = engineSim.run(pl);
+          const hitRightBall = res && res.hit && (targetBallId == null || String(res.targetId) === String(targetBallId));
+          if (hitRightBall && res.potted) {
+            if (!res.cuePotted) {
+              bestPottedPower = trialPower;
+              break;
+            }
+            if (bestPottedPower == null) bestPottedPower = trialPower;
+          }
+          // 若未进袋且目标球实际行程小于到袋距离，继续加力重试
+          const simReach = (hitRightBall && Array.isArray(res.targetPath) && res.targetPath.length >= 2)
+            ? polylineLength(res.targetPath) : 0;
+          if (trialPower >= 100) break;
+          if (!hitRightBall || !res.potted || simReach < distObjToPk + 20) {
+            trialPower = Math.min(100, trialPower + 8);
+          } else {
+            break;
+          }
+        } catch (_) {
+          break;
+        }
+      }
+      if (bestPottedPower != null) {
+        power = bestPottedPower;
+      } else if (trialPower > power) {
+        power = trialPower;
+      }
+    }
+
+    return clamp(Math.round(power), 22, 100);
+  }
+
+  const SNOOKER_COLOR_ORDER = ['yellow', 'green', 'brown', 'blue', 'pink', 'black'];
+  const SNOOKER_COLOR_VALUES = { red: 1, yellow: 2, green: 3, brown: 4, blue: 5, pink: 6, black: 7 };
+  // 标准 12 英尺斯诺克彩球置球点坐标（与 147master.cn 坐标系一致：顶库 +X，底库 -X，左侧 -Y，右侧 +Y）
+  const SNOOKER_COLOR_SPOTS = {
+    black: { x: 1460.35, y: 0 },
+    pink: { x: 892.18, y: 0 },
+    blue: { x: 0, y: 0 },
+    brown: { x: -1047.35, y: 0 },
+    green: { x: -1047.35, y: -292 },
+    yellow: { x: -1047.35, y: 292 },
+  };
+
+  /**
+   * 标准 WPBSA 斯诺克合法目标球种类解析（人机代打与每日挑战共用）：
+   * 优先调用官方 window.SnookerTargetRules.ruleTargetKinds(state)，
+   * 完整覆盖 reds / colorChoice / clearance / finalBlack / respottedBlack / freeBall / nomination。
+   */
+  function resolveStandardSnookerTargetKinds(state) {
+    const objects = activeObjectBalls(state);
+    const rs = (state && state.ruleState) || {};
+    const phase = String(rs.phase || '');
+    const presentColors = SNOOKER_COLOR_ORDER.filter((k) => objects.some((b) => b.kind === k));
+
+    // 自由球已激活但尚未指定自由球种类时，场上所有彩球均可作为候选自由球
+    if (rs.freeBallAvailable) {
+      if (rs.freeBallKind) return [String(rs.freeBallKind)];
+      if (presentColors.length) return presentColors;
+    }
+
+    try {
+      const rulesApi = getGameGlobal('SnookerTargetRules');
+      if (rulesApi && typeof rulesApi.ruleTargetKinds === 'function') {
+        const kinds = rulesApi.ruleTargetKinds(state);
+        if (Array.isArray(kinds) && kinds.length) return kinds.map((k) => String(k));
+      }
+    } catch (_) {}
+
+    if (rs.nominatedColorKind) return [String(rs.nominatedColorKind)];
+    if (phase === 'reds') return ['red'];
+    if (phase === 'colorChoice') return presentColors.length ? presentColors : SNOOKER_COLOR_ORDER.slice();
+    if (phase === 'clearance') {
+      if (rs.targetColorKind) return [String(rs.targetColorKind)];
+      return presentColors.length ? [presentColors[0]] : [];
+    }
+    if (phase === 'finalBlack' || phase === 'respottedBlack') return ['black'];
+
+    // 若简化环境未提供 phase，先看 lastRuleResult.nextTarget（官方规则结算结果）
+    const nextTarget = rs.lastRuleResult && rs.lastRuleResult.nextTarget;
+    if (Array.isArray(nextTarget) && nextTarget.length) {
+      return nextTarget.map((k) => String(k));
+    }
+
+    // 最终兜底：台面有红球则从红球开始，无红球则按黄→绿→棕→蓝→粉→黑顺序清彩
+    if (objects.some((b) => b.kind === 'red')) return ['red'];
+    return presentColors.length ? [presentColors[0]] : [];
+  }
+
   function snapToPerfectPot(options = {}) {
     const autoStrike = options.autoStrike !== false; // 默认自动 100% 满力击球
     const state = readState();
@@ -3319,32 +3693,13 @@
       return false;
     }
 
-    // 严格遵循斯诺克分阶段规则：台面上只要有红球，必须优先清理红球；红球全清后才按分值清理彩球
+    // v1.9.36：每日挑战统一遵循标准 WPBSA 斯诺克红彩交替与分阶段清彩规则
     const redBalls = objects.filter((b) => b.kind === 'red');
     const hasReds = redBalls.length > 0;
-
-    // 彩球法定分值顺序：黄(2) -> 绿(3) -> 咖啡(4) -> 蓝(5) -> 粉(6) -> 黑(7)
-    const COLOR_ORDER = ['yellow', 'green', 'brown', 'blue', 'pink', 'black'];
-
-    let candidateBalls = [];
-    if (hasReds) {
-      // 阶段一【红球优先阶段】：只要还有红球，候选击打目标球严格且仅限红球！彩球全为不可击打障碍球
-      candidateBalls = redBalls;
-    } else {
-      // 阶段二【清彩球阶段】：红球已全部进袋，按斯诺克法定最小分值彩球优先清理
-      let lowestKind = null;
-      for (const k of COLOR_ORDER) {
-        if (objects.some((b) => b.kind === k)) {
-          lowestKind = k;
-          break;
-        }
-      }
-      if (lowestKind) {
-        candidateBalls = objects.filter((b) => b.kind === lowestKind);
-      }
-      if (!candidateBalls.length) {
-        candidateBalls = objects; // 兜底保护
-      }
+    const legalKinds = resolveStandardSnookerTargetKinds(state);
+    let candidateBalls = objects.filter((b) => legalKinds.includes(String(b.kind)));
+    if (!candidateBalls.length) {
+      candidateBalls = hasReds ? redBalls : objects;
     }
 
     // 1. 识别用户当前瞄准意图的目标球 (物理相交优先 > 准星中心垂直距离 perp)
@@ -3418,12 +3773,15 @@
         2.5
       );
 
-      // 贴库球专项安全力度压制（落实台球铁律：贴库轻推，力大必晃）
+      // 贴库球轻推压制，但绝不能低于绿线延伸至袋口的最低可达力度
       if (compResult.cushionHug.isTight) {
         recommendedPower = clamp(recommendedPower, 22, 32);
       } else if (compResult.cushionHug.isNear || compResult.cushionHug.isJawClipping) {
         recommendedPower = clamp(recommendedPower, 22, 38);
       }
+      recommendedPower = ensureDailyPotPower(
+        cue.pos, contactG, ball.pos, effectiveTarget, cueDir, recommendedPower, null, ball.id, false
+      );
 
       if (recommendedPower > 100) return null; // 无法以安全力度打进，排除
 
@@ -3431,7 +3789,8 @@
       const powerPenalty = recommendedPower > 75 ? (recommendedPower - 75) * 0.025 : 0;
       // 贴库自适应补偿稳健路线给予适度加权激励
       const hugBonus = compResult.isCompensated ? 0.35 : 0;
-      const score = (ev.confidence * 4.0) + (cutDot * 3.5) - (distObjToPk / 4000) - powerPenalty + hugBonus;
+      const colorBonus = (legalKinds.length > 1 && ball.kind !== 'red') ? ((SNOOKER_COLOR_VALUES[ball.kind] || 2) * 0.08) : 0;
+      const score = (ev.confidence * 4.0) + (cutDot * 3.5) - (distObjToPk / 4000) - powerPenalty + hugBonus + colorBonus;
 
       return {
         ball,
@@ -3675,11 +4034,24 @@
       ? (chosenRoute.isColorBreakout ? 50 : 65)
       : clamp(chosenRoute.recommendedPower || 50, 20, 100);
 
-    // 终极安全校验：对贴库球与半贴库擦角补偿球出杆力度严格压制
-    if (chosenRoute.cushionHug?.isTight) {
-      strikePower = clamp(strikePower, 22, 32);
-    } else if (chosenRoute.cushionHug?.isJawClipping || chosenRoute.cushionHug?.isNear) {
-      strikePower = clamp(strikePower, 22, 38);
+    // 出杆前闭环校准：贴库可优先轻推，但必须通过最低可达力度与官方仿真进袋验算
+    if (!isBreakup) {
+      if (chosenRoute.cushionHug?.isTight) {
+        strikePower = clamp(strikePower, 22, 32);
+      } else if (chosenRoute.cushionHug?.isJawClipping || chosenRoute.cushionHug?.isNear) {
+        strikePower = clamp(strikePower, 22, 38);
+      }
+      strikePower = ensureDailyPotPower(
+        cue.pos,
+        chosenRoute.contactG,
+        bestBall.pos,
+        chosenRoute.effectiveTarget || targetPocket.opening,
+        perfectAimDir,
+        strikePower,
+        state,
+        bestBall.id,
+        true
+      );
     }
 
     if (isBreakup) {
@@ -3861,6 +4233,3889 @@
     }
   };
 
+
+
+  /* ================================================================== */
+  /* 【击球与 AI 决策记录器 v1.9.40】                                     */
+  /* 记录人机与用户每一杆完整输入、AI 筛选/仿真淘汰详情与停稳结算结果      */
+  /* ================================================================== */
+
+  const ShotRecorder = {
+    recording: false,
+    records: [],
+    _pendingShot: null,
+    _lastAiDiag: null,
+    _maxRecords: 300,
+
+    syncButtonUi() {
+      try {
+        if (ui && typeof ui.updateRecorderBtns === 'function') ui.updateRecorderBtns();
+      } catch (_) {}
+      try {
+        if (window.top && window.top !== window) {
+          if (window.top.__snookerAimUi__ && typeof window.top.__snookerAimUi__.updateRecorderBtns === 'function') {
+            window.top.__snookerAimUi__.updateRecorderBtns();
+          }
+          window.top.postMessage({
+            type: 'SNOOKER_AIM_RECORDER_SYNC',
+            recording: Boolean(this.recording),
+            count: this.records.length,
+          }, '*');
+        }
+      } catch (_) {}
+    },
+
+    toggle() {
+      if (this.recording) {
+        this.stop();
+      } else {
+        this.start();
+      }
+    },
+
+    start() {
+      this.recording = true;
+      this._pendingShot = null;
+      this._lastAiDiag = null;
+      this.syncButtonUi();
+      showToast(`⏺️ 已开始记录击球数据（当前已有 ${this.records.length} 条）`, 1800);
+    },
+
+    stop() {
+      this.recording = false;
+      this.syncButtonUi();
+      showToast(`⏹️ 已停止记录（共记录 ${this.records.length} 条，可点击导出）`, 1800);
+    },
+
+    clear() {
+      this.records = [];
+      this._pendingShot = null;
+      this._lastAiDiag = null;
+      this.syncButtonUi();
+    },
+
+    snapshotRuleState(state) {
+      if (!state) return null;
+      const rs = state.ruleState || {};
+      let rawRuleKinds = null;
+      try {
+        const rulesApi = getGameGlobal('SnookerTargetRules');
+        if (rulesApi && typeof rulesApi.ruleTargetKinds === 'function') {
+          rawRuleKinds = rulesApi.ruleTargetKinds(state);
+        }
+      } catch (e) {
+        rawRuleKinds = 'ERR:' + String((e && e.message) || e);
+      }
+      const lrr = rs.lastRuleResult || null;
+      return {
+        roomMode: detectCurrentRoomMode(state),
+        pathname: location.pathname,
+        currentPlayerId: state.currentPlayerId ?? null,
+        targetMode: state.targetMode ?? null,
+        shotSeq: state.shotSeq ?? null,
+        phase: rs.phase ?? null,
+        targetColorKind: rs.targetColorKind ?? null,
+        requiresNomination: Boolean(rs.requiresNomination),
+        nominatedColorKind: rs.nominatedColorKind ?? null,
+        freeBallAvailable: Boolean(rs.freeBallAvailable),
+        freeBallKind: rs.freeBallKind ?? null,
+        cueBallInHand: Boolean(rs.cueBallInHand),
+        touchingBallIds: Array.isArray(rs.touchingBallIds) ? rs.touchingBallIds.slice() : [],
+        pendingDecision: rs.pendingDecision ? {
+          type: rs.pendingDecision.type,
+          offenderId: rs.pendingDecision.offenderId,
+          nonOffenderId: rs.pendingDecision.nonOffenderId,
+          fouls: rs.pendingDecision.fouls,
+        } : null,
+        snookerTargetRulesKinds: rawRuleKinds,
+        resolvedLegalKinds: resolveStandardSnookerTargetKinds(state),
+        lastRuleResult: lrr ? {
+          foul: Boolean(lrr.foul),
+          fouls: lrr.fouls || [],
+          points: lrr.points ?? null,
+          penalty: lrr.penalty ?? null,
+          firstContactBallId: lrr.firstContactBallId ?? null,
+          pottedBallIds: Array.isArray(lrr.pottedBallIds) ? lrr.pottedBallIds.slice() : [],
+          nextPlayerId: lrr.nextPlayerId ?? null,
+          nextTarget: lrr.nextTarget ?? null,
+          shotTarget: lrr.shotTarget ?? null,
+        } : null,
+      };
+    },
+
+    snapshotBalls(state) {
+      if (!state || !Array.isArray(state.balls)) return [];
+      return state.balls
+        .filter((b) => b && b.pos && Number.isFinite(b.pos.x) && Number.isFinite(b.pos.y))
+        .map((b) => ({
+          id: b.id,
+          kind: b.kind,
+          potted: Boolean(b.potted),
+          x: Math.round(b.pos.x * 10) / 10,
+          y: Math.round(b.pos.y * 10) / 10,
+        }));
+    },
+
+    recordAiThinking(diag) {
+      if (!this.recording || !diag) return;
+      this._lastAiDiag = {
+        ...diag,
+        recordedAt: new Date().toISOString(),
+      };
+    },
+
+    recordHumanTelemetry(info) {
+      if (!this.recording || !info) return;
+      this._lastHumanTelemetry = {
+        ...info,
+        recordedAt: new Date().toISOString(),
+      };
+    },
+
+    onShotStarted(state, pred, actorHint = null) {
+      if (!this.recording || !state) return;
+      const aiActive = Boolean(typeof AutoPlayAI !== 'undefined' && AutoPlayAI && AutoPlayAI.running);
+      const actor = actorHint || (aiActive ? 'ai' : 'user');
+      const cue = getCueBall(state);
+      const aimDir = (pred && pred.aimDir) || (state.aim && state.aim.direction) || null;
+      const power = (pred && (pred.shot?.power ?? pred.power)) || resolveShotSnapshotPower(state) || 0;
+      const tip = (pred && pred.tip) || resolveEffectiveTip(state);
+
+      this._pendingShot = {
+        seq: this.records.length + 1,
+        timestamp: new Date().toISOString(),
+        actor,
+        engineStatus: engineSim.status,
+        fromLiveParams: Boolean(engineSim.params && engineSim.params.fromLive),
+        preShot: {
+          cue: cue && cue.pos ? { x: Math.round(cue.pos.x * 10) / 10, y: Math.round(cue.pos.y * 10) / 10 } : null,
+          aimDir: aimDir ? { x: Number(aimDir.x.toFixed(5)), y: Number(aimDir.y.toFixed(5)) } : null,
+          power: Math.round(Number(power) * 10) / 10,
+          tip: tip ? { x: Number((Number(tip.x) || 0).toFixed(4)), y: Number((Number(tip.y) || 0).toFixed(4)) } : { x: 0, y: 0 },
+          predictedTarget: pred && pred.target && pred.target.ball ? {
+            id: pred.target.ball.id,
+            kind: pred.target.ball.kind,
+            pocket: pred.target.pocket ? pred.target.pocket.label : null,
+            cutAngleDeg: pred.target.cutAngleDeg != null ? Math.round(pred.target.cutAngleDeg * 10) / 10 : null,
+            enginePotted: Boolean(pred.enginePotted),
+            cuePottedWarning: Boolean(pred.cuePottedWarning),
+          } : null,
+          ruleState: this.snapshotRuleState(state),
+          balls: this.snapshotBalls(state),
+        },
+        aiDiag: actor === 'ai' ? this._lastAiDiag : null,
+        humanTelemetry: actor === 'ai' ? this._lastHumanTelemetry : null,
+        postShot: null,
+      };
+      if (actor === 'ai') {
+        this._lastAiDiag = null;
+        this._lastHumanTelemetry = null;
+      }
+    },
+
+    onShotSettled(state) {
+      if (!this.recording || !this._pendingShot) return;
+      const rec = this._pendingShot;
+      this._pendingShot = null;
+
+      const prePotted = new Set((rec.preShot.balls || []).filter((b) => b.potted).map((b) => String(b.id)));
+      const postBalls = this.snapshotBalls(state);
+      const newlyPotted = postBalls
+        .filter((b) => b.potted && !prePotted.has(String(b.id)))
+        .map((b) => ({ id: b.id, kind: b.kind }));
+
+      rec.postShot = {
+        settledAt: new Date().toISOString(),
+        newlyPotted,
+        ruleState: this.snapshotRuleState(state),
+        balls: postBalls,
+      };
+
+      this.records.push(rec);
+      if (this.records.length > this._maxRecords) {
+        this.records.splice(0, this.records.length - this._maxRecords);
+      }
+      this.syncButtonUi();
+    },
+
+    exportJson() {
+      const list = this.records.slice();
+      if (this._pendingShot) list.push({ ...this._pendingShot, pending: true });
+      if (!list.length) {
+        showToast('当前暂无击球记录可导出，请先点击「开始记录击球」', 1800);
+        return false;
+      }
+
+      const payload = {
+        scriptVersion: SCRIPT_VERSION,
+        exportedAt: new Date().toISOString(),
+        url: location.href,
+        totalRecords: list.length,
+        records: list,
+      };
+      const jsonStr = JSON.stringify(payload, null, 2);
+      const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const filename = `snooker-shot-log-v${SCRIPT_VERSION}-${ts}.json`;
+
+      // 优先通过顶层文档触发下载，避免子 iframe 限制
+      const dlDoc = (() => {
+        try { if (window.top && window.top.document && window.top.document.body) return window.top.document; } catch (_) {}
+        return document;
+      })();
+
+      try {
+        const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = dlDoc.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.style.display = 'none';
+        dlDoc.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+          try { a.remove(); } catch (_) {}
+          try { URL.revokeObjectURL(url); } catch (_) {}
+        }, 1000);
+        showToast(`💾 已导出 ${list.length} 条击球记录：${filename}`, 2400);
+        return true;
+      } catch (err) {
+        devLog('error', '[ShotRecorder] 导出失败:', err);
+        showToast('导出失败，已输出至控制台 window.__snookerAimAssistant__.ShotRecorder.records', 2600);
+        return false;
+      }
+    },
+  };
+
+  /* ================================================================== */
+  /* 【人机代打 v1.9.35】分帧异步仿真决策引擎                            */
+  /* 精准对接 core.setTip({x,y}) / canAdjustTip / SnookerTargetRules    */
+  /* 三态球权 + 身份映射 + 进攻叫位 + 防摔袋/贴库/自斯诺 + 防守 + 解球    */
+  /* ================================================================== */
+
+  const OFFICIAL_ASSIST_TIERS = {
+    novice: {
+      id: 'novice',
+      label: '新手',
+      cueLineMode: 'thin',
+      cueLineMaxMm: Infinity,
+      cueCushionShrink: 0.5,
+      cueBackSnookerShrink: 0.5,
+      cueMinMm: 0,
+      greenLineMode: 'thin',
+      greenLineMaxMm: 4000,
+      antiTouchBall: false,
+    },
+    intermediate: {
+      id: 'intermediate',
+      label: '进阶',
+      cueLineMode: 'thin',
+      cueLineMaxMm: Infinity,
+      cueCushionShrink: 0.5,
+      cueBackSnookerShrink: 0.5,
+      cueMinMm: 0,
+      greenLineMode: 'cone',
+      greenLineMaxMm: 4000,
+      antiTouchBall: false,
+    },
+    pro: {
+      id: 'pro',
+      label: '职业',
+      cueLineMode: 'blur',
+      cueLineMaxMm: 1750,
+      cueCushionShrink: 0.2,
+      cueBackSnookerShrink: 0.4,
+      cueMinMm: 87.5,
+      greenLineMode: 'cone',
+      greenLineMaxMm: 4000,
+      antiTouchBall: false,
+    },
+    master: {
+      id: 'master',
+      label: '大师',
+      cueLineMode: 'blur',
+      cueLineMaxMm: 1330,
+      cueCushionShrink: 0.3,
+      cueBackSnookerShrink: 0.5,
+      cueMinMm: 66.5,
+      greenLineMode: 'cone',
+      greenLineMaxMm: 2000,
+      antiTouchBall: true,
+    },
+  };
+  const AUTOPLAY_TIER_STORAGE_KEY = 'snooker_aim_autoplay_tier_v1';
+  const AUTOPLAY_HUMAN_AIM_STORAGE_KEY = 'snooker_aim_autoplay_human_aim_v1';
+  const AUTOPLAY_HUMAN_AIM_MODES = ['standard', 'fast', 'off'];
+  const AUTOPLAY_MODE147_STORAGE_KEY = 'snooker_aim_autoplay_mode147_v1';
+  const AUTOPLAY_TIER_ORDER = ['auto', 'master', 'pro', 'intermediate', 'novice'];
+  const COLLINEAR_MAX_CUT_DEG = 3.0;
+
+  const AutoPlayAI = {
+    running: false,
+    _assistTierPref: null,
+    _humanAimPref: null,
+    _mode147Pref: null,
+    _aimAnimRaf: null,
+    _humanSession: null,
+
+    getHumanAimMode() {
+      try {
+        const saved = localStorage.getItem(AUTOPLAY_HUMAN_AIM_STORAGE_KEY);
+        if (saved === 'standard' || saved === 'fast' || saved === 'off') {
+          this._humanAimPref = saved;
+          return saved;
+        }
+        // 向后兼容旧版 0/1 布尔配置
+        if (saved === '0' || saved === 'false') { this._humanAimPref = 'off'; return 'off'; }
+        if (saved === '1' || saved === 'true') { this._humanAimPref = 'standard'; return 'standard'; }
+      } catch (_) {}
+      if (AUTOPLAY_HUMAN_AIM_MODES.includes(this._humanAimPref)) return this._humanAimPref;
+      this._humanAimPref = 'standard';
+      return 'standard';
+    },
+
+    setHumanAimMode(mode) {
+      let next = 'standard';
+      if (mode === false || mode === '0' || mode === 'off') next = 'off';
+      else if (mode === 'fast') next = 'fast';
+      else next = 'standard';
+      this._humanAimPref = next;
+      try { localStorage.setItem(AUTOPLAY_HUMAN_AIM_STORAGE_KEY, next); } catch (_) {}
+      return next;
+    },
+
+    cycleHumanAimMode() {
+      const cur = this.getHumanAimMode();
+      const idx = AUTOPLAY_HUMAN_AIM_MODES.indexOf(cur);
+      const next = AUTOPLAY_HUMAN_AIM_MODES[(idx + 1) % AUTOPLAY_HUMAN_AIM_MODES.length];
+      return this.setHumanAimMode(next);
+    },
+
+    isHumanAimEnabled() {
+      return this.getHumanAimMode() !== 'off';
+    },
+
+    setHumanAimEnabled(enabled) {
+      return this.setHumanAimMode(enabled ? 'standard' : 'off') !== 'off';
+    },
+
+    toggleHumanAimEnabled() {
+      return this.cycleHumanAimMode();
+    },
+
+    isMode147Enabled() {
+      try {
+        const saved = localStorage.getItem(AUTOPLAY_MODE147_STORAGE_KEY);
+        if (saved === '1' || saved === 'true') { this._mode147Pref = true; return true; }
+        if (saved === '0' || saved === 'false') { this._mode147Pref = false; return false; }
+      } catch (_) {}
+      if (typeof this._mode147Pref === 'boolean') return this._mode147Pref;
+      this._mode147Pref = false;
+      return false;
+    },
+
+    setMode147Enabled(enabled) {
+      const val = Boolean(enabled);
+      this._mode147Pref = val;
+      try { localStorage.setItem(AUTOPLAY_MODE147_STORAGE_KEY, val ? '1' : '0'); } catch (_) {}
+      return val;
+    },
+
+    toggleMode147Enabled() {
+      return this.setMode147Enabled(!this.isMode147Enabled());
+    },
+
+    cancelAimAnimation() {
+      if (this._aimAnimRaf != null) {
+        try { cancelAnimationFrame(this._aimAnimRaf); } catch (_) {}
+        this._aimAnimRaf = null;
+      }
+    },
+
+    getAssistTierPreference() {
+      try {
+        const saved = localStorage.getItem(AUTOPLAY_TIER_STORAGE_KEY);
+        if (saved && AUTOPLAY_TIER_ORDER.includes(saved)) {
+          this._assistTierPref = saved;
+          return saved;
+        }
+      } catch (_) {}
+      if (this._assistTierPref && AUTOPLAY_TIER_ORDER.includes(this._assistTierPref)) {
+        return this._assistTierPref;
+      }
+      this._assistTierPref = 'auto';
+      return 'auto';
+    },
+
+    setAssistTierPreference(tier) {
+      const next = AUTOPLAY_TIER_ORDER.includes(tier) ? tier : 'auto';
+      this._assistTierPref = next;
+      try { localStorage.setItem(AUTOPLAY_TIER_STORAGE_KEY, next); } catch (_) {}
+      return next;
+    },
+
+    cycleAssistTierPreference() {
+      const cur = this.getAssistTierPreference();
+      const idx = AUTOPLAY_TIER_ORDER.indexOf(cur);
+      const next = AUTOPLAY_TIER_ORDER[(idx + 1) % AUTOPLAY_TIER_ORDER.length];
+      return this.setAssistTierPreference(next);
+    },
+
+    // 解析当前生效的官方瞄准线档位（手动覆盖 > 好友对战/内核配置递归探测 > 存储/URL > 页面选中态 DOM 兜底）
+    resolveAssistProfile(state) {
+      const pref = this.getAssistTierPreference();
+      if (pref !== 'auto' && OFFICIAL_ASSIST_TIERS[pref]) {
+        return { ...OFFICIAL_ASSIST_TIERS[pref], source: 'manual', detectMatch: `manual:${pref}` };
+      }
+
+      const matchTierString = (raw) => {
+        if (typeof raw !== 'string') return null;
+        const s = raw.trim().toLowerCase();
+        if (!s || s.length > 48) return null;
+        if (/(^|[^a-z])master([^a-z]|$)|大师/.test(s)) return 'master';
+        if (/(^|[^a-z])(pro|professional)([^a-z]|$)|职业/.test(s)) return 'pro';
+        if (/(^|[^a-z])(intermediate|advanced)([^a-z]|$)|进阶/.test(s)) return 'intermediate';
+        if (/(^|[^a-z])(novice|beginner|rookie|easy)([^a-z]|$)|新手/.test(s)) return 'novice';
+        return null;
+      };
+
+      const core = getLiveCoreInstance();
+      const coreCfg = (core && (typeof core.getConfig === 'function' ? core.getConfig() : core.config)) || {};
+      const winCfg = (typeof window !== 'undefined' && window.GAME_CLIENT_CONFIG) || {};
+      const liteCfg = (typeof window !== 'undefined' && window.SnookerLocalLiteConfig) || {};
+      const threeGameObj = (typeof window !== 'undefined' && window.threeGame) || null;
+
+      let detectedMaxMm = null;
+      let detectedBlurMm = null;
+      let detectedAntiTouch = null;
+      let detectedTierId = null;
+      let detectMatch = null;
+
+      // 1) 浅层递归扫描活跃对局(/api/product/active-match)、内核配置、state 与全局配置
+      const roots = [
+        { name: 'match', obj: this._activeMatchData },
+        { name: 'coreCfg', obj: coreCfg },
+        { name: 'state', obj: state },
+        { name: 'liteCfg', obj: liteCfg },
+        { name: 'threeGame', obj: threeGameObj },
+        { name: 'winCfg', obj: winCfg },
+      ];
+      const visited = new WeakSet();
+      const TIER_KEY_RE = /(assist|diff|tier|level|preset|room|aim|mode|grade|rank|practice|match)/i;
+      const MAX_MM_KEY_RE = /(targetlinemaxdistance|greenlinemaxdistance|targetmaxdistance|aimlinemaxdistance)/i;
+      let visitedNodes = 0;
+
+      const scanObj = (obj, path, depth) => {
+        if (!obj || typeof obj !== 'object' || depth > 4 || visitedNodes > 450) return;
+        if (visited.has(obj)) return;
+        visited.add(obj);
+        visitedNodes++;
+        if (Array.isArray(obj)) {
+          const lim = Math.min(obj.length, 16);
+          for (let i = 0; i < lim; i++) scanObj(obj[i], `${path}[${i}]`, depth + 1);
+          return;
+        }
+        let keys;
+        try { keys = Object.keys(obj); } catch (_) { return; }
+        for (const k of keys) {
+          if (k === 'balls' || k === 'frames' || k === 'events' || k === 'meshes' || k === 'scene' || k === 'renderer' || k === 'camera') continue;
+          let v;
+          try { v = obj[k]; } catch (_) { continue; }
+          if (v == null) continue;
+          const kl = String(k).toLowerCase();
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            if (detectedBlurMm == null && kl === 'cuelineblurmaxlengthmm' && v >= 500 && v <= 3000) {
+              detectedBlurMm = v;
+              if (!detectMatch) detectMatch = `${path}.${k}=${v}`;
+            } else if (detectedMaxMm == null && MAX_MM_KEY_RE.test(kl) && v >= 500 && v <= 6000) {
+              detectedMaxMm = v;
+              if (!detectMatch) detectMatch = `${path}.${k}=${v}`;
+            }
+          } else if (typeof v === 'boolean') {
+            if (detectedAntiTouch == null && (kl === 'antitouchball' || kl === 'preventtouchball')) {
+              detectedAntiTouch = v;
+              if (v && !detectMatch) detectMatch = `${path}.${k}=true`;
+            }
+          } else if (typeof v === 'string') {
+            if (!detectedTierId && TIER_KEY_RE.test(k)) {
+              const tid = matchTierString(v);
+              if (tid) {
+                detectedTierId = tid;
+                if (!detectMatch) detectMatch = `${path}.${k}=${v}`;
+              }
+            }
+          } else if (typeof v === 'object' && depth < 4) {
+            if (TIER_KEY_RE.test(k) || depth <= 1) {
+              scanObj(v, `${path}.${k}`, depth + 1);
+            }
+          }
+        }
+      };
+
+      for (const r of roots) {
+        if (r.obj && typeof r.obj === 'object') scanObj(r.obj, r.name, 0);
+      }
+
+      // 2) 检查 URL 参数与本地存储（localStorage / sessionStorage）
+      if (!detectedTierId && detectedBlurMm == null && detectedMaxMm == null && detectedAntiTouch !== true) {
+        try {
+          const urls = [location.search];
+          try { if (window.top && window.top !== window && window.top.location) urls.push(window.top.location.search); } catch (_) {}
+          for (const qs of urls) {
+            if (!qs) continue;
+            const sp = new URLSearchParams(qs);
+            for (const [k, v] of sp.entries()) {
+              if (!TIER_KEY_RE.test(k)) continue;
+              const tid = matchTierString(v);
+              if (tid) { detectedTierId = tid; detectMatch = `url:${k}=${v}`; break; }
+            }
+            if (detectedTierId) break;
+          }
+        } catch (_) {}
+      }
+
+      if (!detectedTierId && detectedBlurMm == null && detectedMaxMm == null && detectedAntiTouch !== true) {
+        for (const storeName of ['localStorage', 'sessionStorage']) {
+          try {
+            const st = window[storeName];
+            if (!st) continue;
+            for (let i = 0; i < Math.min(st.length, 60); i++) {
+              const sk = st.key(i);
+              if (!sk || sk === AUTOPLAY_TIER_STORAGE_KEY || !TIER_KEY_RE.test(sk)) continue;
+              const rawVal = st.getItem(sk);
+              if (!rawVal || rawVal.length > 2000) continue;
+              const directTid = matchTierString(rawVal);
+              if (directTid) { detectedTierId = directTid; detectMatch = `${storeName}:${sk}=${rawVal}`; break; }
+              if (rawVal.startsWith('{')) {
+                try {
+                  const parsed = JSON.parse(rawVal);
+                  scanObj(parsed, `${storeName}.${sk}`, 1);
+                  if (detectedTierId || detectedBlurMm != null || detectedMaxMm != null || detectedAntiTouch === true) break;
+                } catch (_) {}
+              }
+            }
+          } catch (_) {}
+          if (detectedTierId || detectedBlurMm != null || detectedMaxMm != null || detectedAntiTouch === true) break;
+        }
+      }
+
+      // 3) 页面选中态 DOM 兜底（练球房/对战房当前高亮的难度按钮、下拉选项、模式标签）
+      if (!detectedTierId && detectedBlurMm == null && detectedMaxMm == null && detectedAntiTouch !== true) {
+        const docs = [document];
+        try { if (window.top && window.top !== window && window.top.document) docs.push(window.top.document); } catch (_) {}
+        const domSelectors = [
+          'select',
+          '[aria-selected="true"]',
+          '[aria-pressed="true"]',
+          '[aria-checked="true"]',
+          'button.active',
+          'button.selected',
+          'button[class*="active"]',
+          'button[class*="selected"]',
+          '[class*="active"][class*="tab"]',
+          '[class*="active"][class*="pill"]',
+          '[class*="active"][class*="mode"]',
+          '[class*="active"][class*="tier"]',
+          '[class*="active"][class*="diff"]',
+          '[class*="active"][class*="level"]',
+          '[class*="badge"]',
+          '[class*="tag"]',
+          '[class*="tier"]',
+          '[class*="difficulty"]',
+        ];
+        for (const doc of docs) {
+          if (!doc || detectedTierId) break;
+          for (const sel of domSelectors) {
+            let els;
+            try { els = doc.querySelectorAll(sel); } catch (_) { continue; }
+            for (const el of els) {
+              if (!el || (el.closest && el.closest('#snooker-aim-panel'))) continue;
+              let txt = '';
+              if (el.tagName === 'SELECT') {
+                const opt = el.options && el.options[el.selectedIndex];
+                txt = (opt && opt.textContent) || el.value || '';
+              } else {
+                txt = (el.textContent || '').trim();
+              }
+              if (!txt || txt.length > 24) continue;
+              const tid = matchTierString(txt);
+              if (tid) {
+                detectedTierId = tid;
+                detectMatch = `dom:${sel}=${txt}`;
+                break;
+              }
+            }
+            if (detectedTierId) break;
+          }
+        }
+      }
+
+      let base = OFFICIAL_ASSIST_TIERS.novice;
+      let source = 'auto-default';
+      if (detectedAntiTouch === true || (detectedMaxMm != null && detectedMaxMm <= 2200) ||
+          (detectedBlurMm != null && detectedBlurMm <= 1450) || detectedTierId === 'master') {
+        base = OFFICIAL_ASSIST_TIERS.master;
+        source = 'auto-detected';
+      } else if ((detectedBlurMm != null && detectedBlurMm <= 1900 && detectedBlurMm > 1450) || detectedTierId === 'pro') {
+        base = OFFICIAL_ASSIST_TIERS.pro;
+        source = 'auto-detected';
+      } else if (detectedTierId === 'intermediate') {
+        base = OFFICIAL_ASSIST_TIERS.intermediate;
+        source = 'auto-detected';
+      } else if (detectedTierId === 'novice') {
+        base = OFFICIAL_ASSIST_TIERS.novice;
+        source = 'auto-detected';
+      }
+
+      const greenLineMaxMm = (detectedMaxMm != null) ? detectedMaxMm : base.greenLineMaxMm;
+      const cueLineMaxMm = (base.cueLineMode === 'blur' && detectedBlurMm != null) ? detectedBlurMm : base.cueLineMaxMm;
+      return { ...base, greenLineMaxMm, cueLineMaxMm, source, detectMatch: detectMatch || 'none' };
+    },
+
+    // 按官方模糊白线规则计算母球当前实际有效白色击球线长度（含贴库与后斯诺缩短，最多缩短 95%）
+    computeEffectiveCueLineMaxMm(cuePos, aimDir, objects, bounds, assistProfile) {
+      if (!assistProfile || assistProfile.cueLineMode !== 'blur' || !Number.isFinite(assistProfile.cueLineMaxMm)) {
+        return Infinity;
+      }
+      let cushionPen = 0;
+      if (cuePos && bounds) {
+        const gapX = Math.max(0, bounds.boundX - Math.abs(cuePos.x));
+        const gapY = Math.max(0, bounds.boundY - Math.abs(cuePos.y));
+        const minRailGap = Math.min(gapX, gapY);
+        if (minRailGap < 85) {
+          cushionPen = clamp((85 - minRailGap) / (85 - BALL_RADIUS_MM), 0, 1);
+        }
+      }
+      let backPen = 0;
+      if (cuePos && aimDir && Array.isArray(objects)) {
+        const backDir = { x: -aimDir.x, y: -aimDir.y };
+        for (const b of objects) {
+          if (!b || b.potted || !b.pos || b.kind === 'cue' || b.isCue) continue;
+          const d = V.dist(cuePos, b.pos);
+          if (d >= 150 || d < 1e-3) continue;
+          const toB = V.norm(V.sub(b.pos, cuePos));
+          const align = V.dot(toB, backDir);
+          if (align > 0.65) {
+            const p = clamp(((150 - d) / 90) * ((align - 0.65) / 0.35), 0, 1);
+            if (p > backPen) backPen = p;
+          }
+        }
+      }
+      const shrink = Math.min(
+        0.95,
+        (assistProfile.cueCushionShrink || 0) * cushionPen +
+        (assistProfile.cueBackSnookerShrink || 0) * backPen
+      );
+      const eff = assistProfile.cueLineMaxMm * (1 - shrink);
+      return Math.max(assistProfile.cueMinMm || 0, eff);
+    },
+
+    // 判断进攻路线是否满足“白线能够到目标球 且 绿线出现”或“三点一线例外（切角 ≤ 3°）”
+    checkAttackEligibility(cuePos, contactG, cutDeg, assistProfile, objects = null, bounds = null) {
+      const cueDist = (cuePos && contactG) ? V.dist(cuePos, contactG) : Infinity;
+      const greenLineMaxMm = (assistProfile && Number.isFinite(assistProfile.greenLineMaxMm))
+        ? assistProfile.greenLineMaxMm
+        : 4000;
+      const aimDir = (cuePos && contactG && cueDist > 1e-3) ? V.norm(V.sub(contactG, cuePos)) : null;
+      const effCueLineMm = this.computeEffectiveCueLineMaxMm(cuePos, aimDir, objects, bounds, assistProfile);
+      const effMaxMm = Math.min(greenLineMaxMm, effCueLineMm);
+      const greenLineVisible = cueDist < greenLineMaxMm;
+      const cueLineReachable = cueDist < effCueLineMm;
+      const assistVisible = greenLineVisible && cueLineReachable;
+      const collinearBypass = !assistVisible && Number.isFinite(cutDeg) && cutDeg <= COLLINEAR_MAX_CUT_DEG;
+      return {
+        eligible: assistVisible || collinearBypass,
+        assistVisible,
+        greenLineVisible,
+        cueLineReachable,
+        collinearBypass,
+        cueDist,
+        maxMm: effMaxMm,
+        effCueLineMm: Number.isFinite(effCueLineMm) ? Math.round(effCueLineMm) : null,
+      };
+    },
+
+    // v1.9.52/v1.9.54：真人高难度球战术准入过滤（147模式下放宽开局长台准进入局围黑）
+    evaluateHumanShotFeasibility({ cuePos, cueDist, pocketDist, cutDeg, pocketLabel, bounds, activeBallCount, mode147LongEntry = false }) {
+      const halfTable = (bounds && Number.isFinite(bounds.boundX)) ? bounds.boundX : 1780;
+      const isEndgame = Number.isFinite(activeBallCount) && activeBallCount <= 2;
+      const isMiddlePocket = Boolean(pocketLabel && /中/.test(String(pocketLabel)));
+
+      // 1. 近球大角度打远袋（母球距目标球很近、切角大、且袋距超过半个球台）
+      if (!isEndgame && cueDist < 550 && cutDeg >= 42 && pocketDist >= halfTable) {
+        return { ok: false, reason: 'near-thin-far-pocket' };
+      }
+      // 2. 超极限大薄球（非贴袋死球）
+      if (cutDeg > (isEndgame ? 70 : 64) && pocketDist > 260) {
+        return { ok: false, reason: 'extreme-thin-cut' };
+      }
+      // 3. 中袋窄角长距离球
+      if (!isEndgame && isMiddlePocket && (
+        (cutDeg > 46 && pocketDist > 550) ||
+        (cutDeg > 38 && cueDist > 900 && pocketDist > 450)
+      )) {
+        return { ok: false, reason: 'middle-pocket-tight-cut' };
+      }
+      // 4. 母球死贴库时的中远台/大角度高难球（147开局长台入局切角 <= 45° 放行）
+      if (!isEndgame && cuePos && bounds && Number.isFinite(bounds.boundX) && Number.isFinite(bounds.boundY)) {
+        const cueRailGap = Math.min(
+          Math.max(0, bounds.boundX - Math.abs(cuePos.x)),
+          Math.max(0, bounds.boundY - Math.abs(cuePos.y)),
+        );
+        if (cueRailGap <= 35 && !(mode147LongEntry && cutDeg <= 45) && (cueDist > 1100 || (cutDeg > 35 && pocketDist > 850))) {
+          return { ok: false, reason: 'cushion-cramped-hard' };
+        }
+      }
+      // 5. 双长台有角度球（147开局长台入局允许切角 <= 45° 直接准进围黑）
+      if (!isEndgame && !(mode147LongEntry && cutDeg <= 45) && cueDist > 1500 && pocketDist > 1300 && cutDeg > 26) {
+        return { ok: false, reason: 'double-long-cut' };
+      }
+      return { ok: true, reason: null };
+    },
+
+    // v1.9.54：母球全程轨迹与停点防摔袋危险走廊检测
+    evaluateCuePocketRisk(cuePath, cueEnd, pockets) {
+      if (!Array.isArray(pockets) || !pockets.length) {
+        return { reject: false, penalty: 0, minPathDist: Infinity, minEndDist: Infinity };
+      }
+      const pkPts = pockets.map((pk) => pk && (pk.opening || pk.center)).filter(Boolean);
+      if (!pkPts.length) return { reject: false, penalty: 0, minPathDist: Infinity, minEndDist: Infinity };
+
+      let minPathDist = Infinity;
+      if (Array.isArray(cuePath) && cuePath.length) {
+        // 跳过撞击前起点，重点检测撞球后母球走位轨迹是否擦过任意袋口
+        for (let i = 1; i < cuePath.length; i++) {
+          const pt = cuePath[i];
+          if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+          for (const pk of pkPts) {
+            const d = V.dist(pt, pk);
+            if (d < minPathDist) minPathDist = d;
+          }
+        }
+      }
+      let minEndDist = Infinity;
+      if (cueEnd && Number.isFinite(cueEnd.x) && Number.isFinite(cueEnd.y)) {
+        for (const pk of pkPts) {
+          const d = V.dist(cueEnd, pk);
+          if (d < minEndDist) minEndDist = d;
+        }
+      }
+      const overallMin = Math.min(minPathDist, minEndDist);
+      if (overallMin < 72) {
+        return { reject: true, penalty: -600, minPathDist, minEndDist };
+      }
+      let penalty = 0;
+      if (minPathDist < 115) penalty -= 220;
+      if (minEndDist < 105) penalty -= 260;
+      return { reject: false, penalty, minPathDist, minEndDist };
+    },
+
+    // 识别斯诺克标准开球局面（首杆 / 球在手 且 14+ 颗红球保持初始三角形）
+    isOpeningBreakState(state, objects) {
+      if (!state || !Array.isArray(objects)) return false;
+      const rs = state.ruleState || {};
+      const isFirstOrInHand = (state.shotSeq == null || Number(state.shotSeq) <= 1 || Boolean(rs.cueBallInHand));
+      if (!isFirstOrInHand) return false;
+      const reds = objects.filter((b) => b && !b.potted && b.kind === 'red' && b.pos);
+      if (reds.length < 14) return false;
+      return reds.every((b) => b.pos.x > 870 && b.pos.x < 1200 && Math.abs(b.pos.y) < 165);
+    },
+    phase: 'idle', // idle | wait_turn | thinking | executing | wait_settle
+    statusText: '',
+    _matchPlayerId: null,
+    _matchRoomId: null,
+    _matchFetchedAt: 0,
+    _matchFetching: false,
+    _lastShotAt: 0,
+    _lastThinkDoneAt: 0,
+    _thinkJob: null, // { mode, queue, idx, best, startedAt, state, cue, pockets, bounds, legalKinds, legalIds, nextKinds, allBalls }
+    _shootTimer: null,
+    _stallRetries: 0,
+    _startedAt: 0,
+    _inputLockAbort: null,
+    _preShotMeta: null,
+
+    syncButtonUi() {
+      try {
+        if (ui && typeof ui.updateAutoPlayBtn === 'function') ui.updateAutoPlayBtn();
+      } catch (_) {}
+      try {
+        if (window.top && window.top !== window) {
+          if (window.top.__snookerAimUi__ && typeof window.top.__snookerAimUi__.updateAutoPlayBtn === 'function') {
+            window.top.__snookerAimUi__.updateAutoPlayBtn();
+          }
+          window.top.postMessage({ type: 'SNOOKER_AIM_AUTOPLAY_SYNC', running: Boolean(this.running) }, '*');
+        }
+      } catch (_) {}
+    },
+
+    installInputLock() {
+      // v1.9.56：仿照每日挑战模式，仅接管击球控制权，不再拦截全屏事件，确保游戏官方所有界面按钮可正常点击
+      this.removeInputLock();
+    },
+
+    removeInputLock() {
+      if (this._inputLockAbort) {
+        try { this._inputLockAbort.abort(); } catch (_) {}
+        this._inputLockAbort = null;
+      }
+    },
+
+    isActive() {
+      return Boolean(this.running);
+    },
+
+    toggle() {
+      if (this.running) {
+        this.stop('已停止人机代打');
+      } else {
+        this.start();
+      }
+    },
+
+    start() {
+      const state = readState();
+      if (!state) {
+        showToast('未检测到有效球局，无法开启人机代打', 1600);
+        return false;
+      }
+      if (isSettlementOrGameOverScreen(state) || isLobbyOrNonTableScreen(state)) {
+        showToast('请进入球桌对局后再开启人机代打', 1600);
+        return false;
+      }
+      // 与每日挑战自动化互斥
+      try {
+        if (DailyChallengeEngine.running) DailyChallengeEngine.stop('切换为人机代打模式');
+        if (typeof DailyRunner !== 'undefined' && DailyRunner && DailyRunner.isBusy && DailyRunner.isBusy()) {
+          DailyRunner.pause('切换为人机代打模式');
+        }
+      } catch (_) {}
+
+      this.running = true;
+      this.phase = 'wait_turn';
+      this._startedAt = performance.now();
+      this.statusText = '🤖 人机代打已接管，准备出杆...';
+      this._thinkJob = null;
+      this._stallRetries = 0;
+      if (engineSim.status === 'idle') {
+        try { engineSim.load(); } catch (_) {}
+      }
+      const isPractice = /^\/practice\/?$/i.test(location.pathname) || (detectCurrentRoomMode(state)?.mode === 'practice');
+      if (!isPractice) this.refreshMatchIdentity(true);
+      this._humanSession = null;
+      this.installInputLock();
+      this.syncButtonUi();
+      try {
+        const topUi = (window.top && window.top.__snookerAimUi__) || ui;
+        if (topUi && typeof topUi.setCollapsed === 'function') topUi.setCollapsed(true);
+      } catch (_) {}
+      showToast('🤖 人机代打已接管击球（不影响界面按钮点击，按 ESC 或点按钮可暂停）', 2000);
+      return true;
+    },
+
+    stop(reason) {
+      this.running = false;
+      this.phase = 'idle';
+      this.statusText = '';
+      this._thinkJob = null;
+      this._preShotMeta = null;
+      this._stallRetries = 0;
+      if (this._shootTimer) {
+        clearTimeout(this._shootTimer);
+        this._shootTimer = null;
+      }
+      this.cancelAimAnimation();
+      if (this._humanSession) this._humanSession.breakStreak = 0;
+      this.removeInputLock();
+      this.syncButtonUi();
+      if (reason) showToast(reason, 1600);
+    },
+
+    refreshMatchIdentity(force = false) {
+      const now = Date.now();
+      if (this._matchFetching) return;
+      if (!force && this._matchFetchedAt && (now - this._matchFetchedAt) < 12000) return;
+      this._matchFetching = true;
+      fetch('/api/product/active-match', { credentials: 'include' })
+        .then((res) => (res && res.ok ? res.json() : null))
+        .then((data) => {
+          const m = data && data.match;
+          this._activeMatchData = (data && typeof data === 'object') ? data : null;
+          if (m && m.playerId) {
+            this._matchPlayerId = String(m.playerId);
+            this._matchRoomId = m.roomId != null ? String(m.roomId) : null;
+          } else {
+            this._matchPlayerId = null;
+            this._matchRoomId = null;
+          }
+          try { if (ui && typeof ui.updateAutoPlayTierBtn === 'function') ui.updateAutoPlayTierBtn(); } catch (_) {}
+          this._matchFetchedAt = Date.now();
+        })
+        .catch(() => {
+          this._matchFetchedAt = Date.now();
+        })
+        .finally(() => {
+          this._matchFetching = false;
+        });
+    },
+
+    // 三态球权 + 身份映射 + canAdjustTip 双重门控
+    checkTurnOwnership(state) {
+      if (!state) return { canPlay: false, reason: 'no-state', label: '等待球局...' };
+      const rs = state.ruleState || {};
+      if (state.frameOver || state.matchOver || rs.phase === 'frameOver') {
+        return { canPlay: false, reason: 'frame-over', label: '本局已结束' };
+      }
+      // 1. 犯规裁决期间：回合归属未定，严禁操作！
+      if (rs.pendingDecision) {
+        return { canPlay: false, reason: 'pending-decision', label: '等待犯规裁决...' };
+      }
+
+      const cue = getCueBall(state);
+      if (!cue || cue.potted || !cue.pos) {
+        return { canPlay: false, reason: 'cue-in-hand', label: '请先在 D 区摆放母球' };
+      }
+
+      const roomMode = detectCurrentRoomMode(state);
+      const isPractice = Boolean(
+        (roomMode && roomMode.mode === 'practice') ||
+        /^\/practice\/?$/i.test(location.pathname)
+      );
+
+      // 2. 判定当前行动座位号（刚结算优先看 lastRuleResult.nextPlayerId，其次 currentPlayerId）
+      const activeId = (rs.lastRuleResult && rs.lastRuleResult.nextPlayerId)
+        ? String(rs.lastRuleResult.nextPlayerId)
+        : (state.currentPlayerId != null ? String(state.currentPlayerId) : null);
+
+      if (!isPractice) {
+        this.refreshMatchIdentity(false);
+        if (this._matchPlayerId && activeId && activeId !== this._matchPlayerId) {
+          return { canPlay: false, reason: 'opponent-turn', label: '等待对手出杆...' };
+        }
+      }
+
+      // 3. 内核操作门控：canAdjustTip() 内部会校验 replay / network.canOperate() / frameOver / pendingDecision
+      const core = getLiveCoreInstance();
+      if (core && typeof core.canAdjustTip === 'function') {
+        try {
+          if (!core.canAdjustTip()) {
+            return { canPlay: false, reason: 'cannot-operate', label: '等待操作权限...' };
+          }
+        } catch (_) {}
+      }
+
+      return { canPlay: true, reason: 'my-turn', label: '我方球权' };
+    },
+
+    // 共享标准 WPBSA 斯诺克合法目标球解析
+    resolveLegalTargetKinds(state) {
+      return resolveStandardSnookerTargetKinds(state);
+    },
+
+    // 推算打进当前目标球后，下一杆的合法目标球种类（精准覆盖 6 阶段与最后一颗红球后的过渡彩球）
+    predictNextTurnKinds(state, pottedKind, afterBalls) {
+      const rs = (state && state.ruleState) || {};
+      const phase = String(rs.phase || '');
+      const pool = Array.isArray(afterBalls)
+        ? afterBalls.filter((b) => b && !b.potted && b.kind !== 'cue' && !b.isCue)
+        : activeObjectBalls(state);
+      const redsRemaining = pool.filter((b) => b.kind === 'red').length;
+      const presentColors = SNOOKER_COLOR_ORDER.filter((k) => pool.some((b) => b.kind === k));
+
+      // 1. 红球阶段（或自由球当红球打）打进后，下一杆一定是任意彩球（colorChoice）
+      if (phase === 'reds' || pottedKind === 'red' || (rs.freeBallAvailable && redsRemaining > 0)) {
+        return presentColors.length ? presentColors : SNOOKER_COLOR_ORDER.slice();
+      }
+
+      // 2. 红彩交替的彩球阶段（colorChoice）：
+      //    - 若台面还有红球 -> 下一杆回到打红球 ['red']；
+      //    - 若台面已无红球（最后一颗红球后的过渡彩球）-> 该彩球复位后正式进入清彩，下一杆打最低分彩球（黄球）！
+      if (phase === 'colorChoice') {
+        if (redsRemaining > 0) return ['red'];
+        return presentColors.length ? [presentColors[0]] : ['yellow'];
+      }
+
+      // 3. 争黑/最终黑球打进后清台结束
+      if (phase === 'finalBlack' || phase === 'respottedBlack') return [];
+
+      // 4. 清彩阶段（clearance）：严格按黄→绿→棕→蓝→粉→黑顺延
+      const idx = SNOOKER_COLOR_ORDER.indexOf(pottedKind);
+      for (let i = Math.max(0, idx + 1); i < SNOOKER_COLOR_ORDER.length; i++) {
+        if (pool.some((b) => b.kind === SNOOKER_COLOR_ORDER[i])) return [SNOOKER_COLOR_ORDER[i]];
+      }
+      return [];
+    },
+
+    // 在红彩交替阶段（colorChoice / 自由球）模拟彩球进袋后的标准置球点复位
+    respotColorInBalls(state, afterBalls, pottedBall) {
+      if (!Array.isArray(afterBalls) || !pottedBall || pottedBall.kind === 'red') return afterBalls;
+      const rs = (state && state.ruleState) || {};
+      const phase = String(rs.phase || '');
+      const shouldRespot = phase === 'colorChoice' || Boolean(rs.freeBallAvailable);
+      if (!shouldRespot) return afterBalls;
+
+      const cloned = afterBalls.map((b) => ({
+        ...b,
+        pos: b.pos ? { x: b.pos.x, y: b.pos.y } : b.pos,
+      }));
+      const target = cloned.find((b) => b && String(b.id) === String(pottedBall.id));
+      if (!target || !target.potted) return cloned;
+
+      const isSpotFree = (pt) => {
+        for (const other of cloned) {
+          if (!other || other.potted || String(other.id) === String(target.id) || !other.pos) continue;
+          if (Math.hypot(other.pos.x - pt.x, other.pos.y - pt.y) < COLLISION_DIST_MM + 1) return false;
+        }
+        return true;
+      };
+
+      const ownSpot = SNOOKER_COLOR_SPOTS[pottedBall.kind];
+      let chosenSpot = (ownSpot && isSpotFree(ownSpot)) ? ownSpot : null;
+      if (!chosenSpot) {
+        // 本球置球点被占时，按 WPBSA 规则优先借用最高分空置球点
+        for (const k of ['black', 'pink', 'blue', 'brown', 'green', 'yellow']) {
+          const sp = SNOOKER_COLOR_SPOTS[k];
+          if (sp && isSpotFree(sp)) {
+            chosenSpot = sp;
+            break;
+          }
+        }
+      }
+      if (chosenSpot) {
+        target.potted = false;
+        target.pos = { x: chosenSpot.x, y: chosenSpot.y };
+      }
+      return cloned;
+    },
+
+    // 分析红球堆聚团情况，判断当前是否处于“无单叫球、需要 K 球”局面
+    // v1.9.57：排除蛇彩一字队列，并收紧为真正的二维紧密球堆判定（间距 < 72mm 且存在核心多邻接与二维展宽）
+    analyzePackSplitNeed(balls) {
+      const reds = (balls || []).filter((b) => b && !b.potted && b.kind === 'red' && b.pos);
+      if (reds.length < 4) {
+        return { needPackSplit: false, packCenter: null, redCount: reds.length, clusteredCount: 0 };
+      }
+      const lineupCheck = (typeof this.detectLineupPattern === 'function')
+        ? this.detectLineupPattern(balls)
+        : null;
+      const clustered = [];
+      let coreMultiNeighborCount = 0;
+      for (let i = 0; i < reds.length; i++) {
+        let neighborCount = 0;
+        for (let j = 0; j < reds.length; j++) {
+          if (i === j) continue;
+          if (V.dist(reds[i].pos, reds[j].pos) < 72) neighborCount++;
+        }
+        if (neighborCount >= 1) clustered.push(reds[i]);
+        if (neighborCount >= 2) coreMultiNeighborCount++;
+      }
+      const ratio = clustered.length / reds.length;
+      const pool = clustered.length >= 2 ? clustered : reds;
+      let sx = 0; let sy = 0;
+      let minY = Infinity; let maxY = -Infinity;
+      for (const r of pool) {
+        sx += r.pos.x;
+        sy += r.pos.y;
+        if (r.pos.y < minY) minY = r.pos.y;
+        if (r.pos.y > maxY) maxY = r.pos.y;
+      }
+      const packCenter = { x: sx / pool.length, y: sy / pool.length };
+      const is2DCluster = (maxY - minY) >= 65 && coreMultiNeighborCount >= 2;
+      const needPackSplit = !(lineupCheck && lineupCheck.isLineup)
+        && clustered.length >= 4
+        && ratio >= 0.55
+        && is2DCluster;
+      return {
+        needPackSplit,
+        packCenter,
+        redCount: reds.length,
+        clusteredCount: clustered.length,
+      };
+    },
+
+    // v1.9.55：识别蛇彩/中轴排布红球列（多颗红球沿纵向中轴 |y|<=165 排开）
+    detectLineupPattern(balls) {
+      const reds = (balls || []).filter((b) => b && !b.potted && b.kind === 'red' && b.pos);
+      if (reds.length < 4) {
+        return { isLineup: false, headRed: null, orderedRedIds: [] };
+      }
+      const axisReds = reds.filter((r) => Math.abs(r.pos.y) <= 165);
+      let minX = Infinity; let maxX = -Infinity;
+      for (const r of axisReds) {
+        if (r.pos.x < minX) minX = r.pos.x;
+        if (r.pos.x > maxX) maxX = r.pos.x;
+      }
+      const isLineup = axisReds.length >= Math.max(4, Math.ceil(reds.length * 0.65)) && (maxX - minX) >= 320;
+      const sorted = reds.slice().sort((a, b) => b.pos.x - a.pos.x); // 从黑球端(x大)向蓝球端(x小)排序
+      return {
+        isLineup,
+        headRed: sorted[0] || null,
+        orderedRedIds: sorted.map((r) => String(r.id)),
+      };
+    },
+
+    // 计算击打球 b 后，下一杆最理想的目标区中心（用于评估顺角位 vs 反角位）
+    resolveContinuationZone(activeObjs, b, flowCtx) {
+      const reds = (activeObjs || []).filter((o) => o && o.kind === 'red' && o.pos && String(o.id) !== String(b.id));
+      if (String(b.kind) === 'red') {
+        const black = (activeObjs || []).find((o) => o && o.kind === 'black' && o.pos);
+        if (flowCtx && flowCtx.mode147Active) return (black && black.pos) || SNOOKER_COLOR_SPOTS.black;
+        const pink = (activeObjs || []).find((o) => o && o.kind === 'pink' && o.pos);
+        if (black && V.dist(b.pos, black.pos) < 1200) return black.pos;
+        if (pink) return pink.pos;
+        return SNOOKER_COLOR_SPOTS.black;
+      }
+      if (reds.length > 0) {
+        // 蛇彩/147 模式下打完黑球后，直接指向最靠近黑球端的下一颗端头红球
+        if (flowCtx && (flowCtx.isLineup || flowCtx.mode147Active) && !flowCtx.needPackSplit) {
+          const headRed = reds.slice().sort((a, c) => c.pos.x - a.pos.x)[0];
+          if (headRed && headRed.pos) return headRed.pos;
+        }
+        // 红彩交替阶段打完彩球后回到红球区
+        if (flowCtx && flowCtx.packCenter) return flowCtx.packCenter;
+        let sx = 0; let sy = 0;
+        for (const r of reds) { sx += r.pos.x; sy += r.pos.y; }
+        return { x: sx / reds.length, y: sy / reds.length };
+      }
+      // 清彩阶段：严格指向顺序下一颗彩球
+      const idx = SNOOKER_COLOR_ORDER.indexOf(String(b.kind));
+      if (idx >= 0) {
+        for (let i = idx + 1; i < SNOOKER_COLOR_ORDER.length; i++) {
+          const nxt = activeObjs.find((o) => o && o.kind === SNOOKER_COLOR_ORDER[i] && o.pos);
+          if (nxt) return nxt.pos;
+        }
+      }
+      return null;
+    },
+
+    // 评估某个台面状态对指定目标球集合的最佳进攻机会（用于叫位评分 & 对手漏球风险评估）
+    // 当传入 assistProfile 时，套用白线+绿线距离上限与三点一线（≤3°）准入；当传入 flowCtx 时，评估顺角位/反角 K 球位
+    evaluateTableAttackPotential(cuePos, balls, targetKinds, pockets, bounds, assistProfile = null, flowCtx = null) {
+      if (!cuePos || !Array.isArray(balls) || !targetKinds.length) {
+        return { bestScore: 0, hasPot: false, bestAimDir: null, canSeeAny: false, isNaturalFlow: false, bestCutDeg: 90, playableBallCount: 0 };
+      }
+      const activeObjs = balls.filter((b) => b && !b.potted && b.pos && b.kind !== 'cue' && !b.isCue);
+      const legalObjs = activeObjs.filter((b) => targetKinds.includes(String(b.kind)));
+      if (!legalObjs.length) return { bestScore: 0, hasPot: false, bestAimDir: null, canSeeAny: false, isNaturalFlow: false, bestCutDeg: 90, playableBallCount: 0 };
+
+      let bestScore = -Infinity;
+      let hasPot = false;
+      let bestAimDir = null;
+      let canSeeAny = false;
+      let bestNaturalFlow = false;
+      let bestCutDeg = 90;
+      const playableBallIds = new Set();
+
+      for (const b of legalObjs) {
+        // 先检查是否被斯诺克（直线能否直接看到该合法球）
+        const dirToBall = V.norm(V.sub(b.pos, cuePos));
+        const directHit = rayFirstBall(cuePos, dirToBall, activeObjs, null);
+        if (directHit && String(directHit.ball.id) === String(b.id)) {
+          canSeeAny = true;
+        }
+
+        for (const pk of pockets) {
+          const rawPkPt = pk.opening || pk.center;
+          const isPocketHanger = Boolean(rawPkPt && V.dist(b.pos, rawPkPt) < 140);
+          const comp = isPocketHanger ? { targetPoint: pk.center || rawPkPt, cushionHug: false } : resolveCompensatedPocketTarget(b.pos, pk, bounds);
+          const effTarget = comp.targetPoint;
+          const dirToPk = V.norm(V.sub(effTarget, b.pos));
+          if (V.dot(dirToPk, pk.normal) <= (isPocketHanger ? 0.05 : 0.08)) continue;
+          const rawEv = evaluatePocket(b.pos, dirToPk, pk, effTarget);
+          const ev = (rawEv && rawEv.confidence >= 0.15)
+            ? rawEv
+            : (isPocketHanger ? { confidence: 0.72 } : null);
+          if (!ev) continue;
+
+          const contactG = V.sub(b.pos, V.scale(dirToPk, COLLISION_DIST_MM));
+          const cueDir = V.norm(V.sub(contactG, cuePos));
+          const cutDot = V.dot(cueDir, dirToPk);
+          if (cutDot < 0.34) continue; // 下一杆切角 > 70° 不算稳健叫位
+
+          if (pathBlocked(cuePos, contactG, activeObjs, b.id, 'cue')) continue;
+          if (pathBlocked(b.pos, effTarget, activeObjs, b.id, 'cue')) continue;
+
+          const distCue = V.dist(cuePos, contactG);
+          const distObj = V.dist(b.pos, effTarget);
+          let rangeAdj = 0;
+          if (assistProfile) {
+            const cutDegNext = Math.acos(clamp(cutDot, -1, 1)) * 180 / Math.PI;
+            const elig = this.checkAttackEligibility(cuePos, contactG, cutDegNext, assistProfile, activeObjs, bounds);
+            if (!elig.eligible) continue; // 超出绿线距离且非三点一线，下一杆不可进攻
+            const feasNext = this.evaluateHumanShotFeasibility({
+              cuePos,
+              cueDist: distCue,
+              pocketDist: distObj,
+              cutDeg: cutDegNext,
+              pocketLabel: pk.label,
+              bounds,
+              activeBallCount: activeObjs.length,
+            });
+            if (!feasNext.ok) continue; // 下一杆属于反常识高难球，不算有效进攻延续
+            const ratio = distCue / Math.max(1, elig.maxMm);
+            if (elig.collinearBypass) {
+              rangeAdj = -25; // 三点一线虽可攻，但仍优先走到绿线安全区内
+            } else if (ratio <= 0.65) {
+              // 黄金控位区（大师档 ≤ 1300mm）：绿线充足且留足走位容错
+              rangeAdj = distCue < 140 ? 35 : Math.round(45 + (1 - ratio / 0.65) * 45);
+            } else if (ratio <= 0.88) {
+              // 常规可用区（大师档 1300~1760mm）：平滑过渡
+              rangeAdj = Math.round((0.88 - ratio) / 0.23 * 25);
+            } else {
+              // 边缘预警区（大师档 1760~2000mm）：防止多滚几厘米超距断杆
+              rangeAdj = -Math.round(((ratio - 0.88) / 0.12) * 120);
+            }
+          }
+
+          const cutDegNext = Math.acos(clamp(cutDot, -1, 1)) * 180 / Math.PI;
+          let flowAdj = 0;
+          let isNaturalFlow = false;
+          if (flowCtx) {
+            // 计算母球击打 b 后的 90° 自然分离切线方向
+            const tanRaw = V.sub(cueDir, V.scale(dirToPk, cutDot));
+            const tanLen = V.len(tanRaw);
+            const tangentDir = tanLen > 1e-4 ? V.scale(tanRaw, 1 / tanLen) : null;
+            const contPt = this.resolveContinuationZone(activeObjs, b, flowCtx);
+            const toCont = (contPt && V.dist(b.pos, contPt) > 10) ? V.norm(V.sub(contPt, b.pos)) : null;
+            const flowDot = (tangentDir && toCont) ? V.dot(tangentDir, toCont) : 0;
+
+            const isSplitColor = Boolean(
+              flowCtx.needPackSplit &&
+              (b.kind === 'black' || b.kind === 'pink' || b.kind === 'blue') &&
+              flowCtx.packCenter
+            );
+            if (isSplitColor) {
+              // 必须 K 球时：允许叫到黑/粉/蓝上位反角，只要自然分离方向指向红球堆中心即给高额 K 球位奖励
+              const toPack = V.norm(V.sub(flowCtx.packCenter, b.pos));
+              const packDot = tangentDir ? V.dot(tangentDir, toPack) : 0;
+              if (cutDegNext >= 16 && cutDegNext <= 48 && packDot > 0.35) {
+                flowAdj = Math.round(80 + packDot * 45);
+                isNaturalFlow = true;
+              } else if (cutDegNext > 38 && flowDot < -0.25) {
+                flowAdj = -50;
+              }
+            } else {
+              // v1.9.55：黄金微顺角曲线（6°~24°小顺角最佳，轻罚需长走位的<3.5°死直球，重罚>28°大反角）
+              if (cutDegNext >= 6 && cutDegNext <= 24 && flowDot > 0.20) {
+                flowAdj = Math.round(95 + flowDot * 35);
+                isNaturalFlow = true;
+              } else if (cutDegNext > 24 && cutDegNext <= 38 && flowDot > 0.25) {
+                flowAdj = Math.round(65 + flowDot * 30);
+                isNaturalFlow = true;
+              } else if (cutDegNext >= 6 && cutDegNext <= 22 && flowDot >= -0.1) {
+                flowAdj = 45;
+                isNaturalFlow = true;
+              } else if (cutDegNext < 3.5 && contPt && V.dist(b.pos, contPt) > 420) {
+                flowAdj = -30; // 避免校成 0° 死直球导致下一杆缺乏走位分离角
+              } else if (cutDegNext > 28 && flowDot < -0.20) {
+                flowAdj = -Math.round(110 + Math.abs(flowDot) * 55);
+              }
+            }
+          }
+
+          playableBallIds.add(String(b.id));
+          const potScore = (cutDot * 140) + (ev.confidence * 80) - (distCue / 45) - (distObj / 55) + rangeAdj + flowAdj;
+          if (potScore > bestScore) {
+            bestScore = potScore;
+            hasPot = true;
+            bestAimDir = cueDir;
+            bestNaturalFlow = isNaturalFlow;
+            bestCutDeg = Math.round(cutDegNext);
+          }
+        }
+      }
+
+      return {
+        bestScore: hasPot ? bestScore : 0,
+        hasPot,
+        bestAimDir,
+        canSeeAny,
+        isNaturalFlow: bestNaturalFlow,
+        bestCutDeg,
+        playableBallCount: playableBallIds.size,
+      };
+    },
+
+    // v1.9.59：为 Ply-2 真物理前瞻快速筛选下一杆 Top 2 合法进攻路线（基于真实模拟台面 S1）
+    buildPly2Routes(cuePos, balls, targetKinds, pockets, bounds, assistProfile, mode147Active) {
+      if (!cuePos || !Array.isArray(balls) || !Array.isArray(targetKinds) || !targetKinds.length) return [];
+      const activeObjs = balls.filter((b) => b && !b.potted && b.pos && b.kind !== 'cue' && !b.isCue);
+      const legalObjs = activeObjs.filter((b) => targetKinds.includes(String(b.kind)));
+      if (!legalObjs.length) return [];
+
+      const routes = [];
+      for (const b of legalObjs) {
+        for (const pk of pockets) {
+          const rawPkPt = pk.opening || pk.center;
+          const isPocketHanger = Boolean(rawPkPt && V.dist(b.pos, rawPkPt) < 140);
+          const comp = isPocketHanger
+            ? { targetPoint: pk.center || rawPkPt, cushionHug: false }
+            : resolveCompensatedPocketTarget(b.pos, pk, bounds);
+          const effTarget = comp.targetPoint;
+          const dirToPk = V.norm(V.sub(effTarget, b.pos));
+          if (V.dot(dirToPk, pk.normal) <= (isPocketHanger ? 0.05 : 0.08)) continue;
+          const rawEv = evaluatePocket(b.pos, dirToPk, pk, effTarget);
+          const ev = (rawEv && rawEv.confidence >= 0.15)
+            ? rawEv
+            : (isPocketHanger ? { confidence: 0.72 } : null);
+          if (!ev) continue;
+
+          const contactG = V.sub(b.pos, V.scale(dirToPk, COLLISION_DIST_MM));
+          const cueDir = V.norm(V.sub(contactG, cuePos));
+          const cutDot = V.dot(cueDir, dirToPk);
+          if (cutDot < 0.34) continue;
+          if (pathBlocked(cuePos, contactG, activeObjs, b.id, 'cue')) continue;
+          if (pathBlocked(b.pos, effTarget, activeObjs, b.id, 'cue')) continue;
+
+          const cutDeg = Math.acos(clamp(cutDot, -1, 1)) * 180 / Math.PI;
+          const distCue = V.dist(cuePos, contactG);
+          const distObj = V.dist(b.pos, effTarget);
+          if (assistProfile) {
+            const elig = this.checkAttackEligibility(cuePos, contactG, cutDeg, assistProfile, activeObjs, bounds);
+            if (!elig.eligible) continue;
+            const feas = this.evaluateHumanShotFeasibility({
+              cuePos,
+              cueDist: distCue,
+              pocketDist: distObj,
+              cutDeg,
+              pocketLabel: pk.label,
+              bounds,
+              activeBallCount: activeObjs.length,
+            });
+            if (!feas.ok) continue;
+          }
+
+          const basePwr = clamp(Math.round(22 + (distCue + distObj) / 95 + (1 - cutDot) * 18), 22, 82);
+          let geoScore = (cutDot * 6.5) + (ev.confidence * 3.0) - (distCue / 600) - (distObj / 700);
+          if (mode147Active && b.kind === 'black') geoScore += 6.0;
+          routes.push({
+            ball: b,
+            pocket: pk,
+            cueDir,
+            cutDeg: Math.round(cutDeg),
+            cueDist: distCue,
+            pocketDist: distObj,
+            minPwr: basePwr,
+            geoScore,
+          });
+        }
+      }
+
+      routes.sort((a, b) => b.geoScore - a.geoScore);
+      const picked = [];
+      const seenBalls = new Set();
+      for (const r of routes) {
+        if (picked.length >= 2) break;
+        const bk = String(r.ball.id);
+        if (seenBalls.has(bk) && routes.some((x) => !seenBalls.has(String(x.ball.id)))) continue;
+        seenBalls.add(bk);
+        picked.push(r);
+      }
+      return picked;
+    },
+
+    // v1.9.58：职业级防守候选生成器（标准遏制防守 + 极薄切球回底库 Thin Safety + 死力轻贴球 Roll-Up）
+    buildProSafetyItems(cue, objects, legalBalls, directLegalTargets, cueBallId) {
+      const items = [];
+      // 1) 标准直线防守 + 死力轻贴球（Roll-Up）
+      for (const dt of (directLegalTargets || []).slice(0, 8)) {
+        for (const pwr of [20, 36, 52]) {
+          items.push({ kind: 'safety', safetyStyle: pwr <= 22 ? 'rollup' : 'contain', ball: dt.ball, dir: dt.dir, power: pwr, tip: { x: 0, y: 0 } });
+        }
+      }
+      // 2) 极薄切球回底库（Thin Safety）：优先薄切红球/目标球外缘，把母球送回 D 区底库彩球后方
+      if (cue && cue.pos && Array.isArray(legalBalls)) {
+        const thinCandidates = legalBalls
+          .filter((b) => b && !b.potted && b.pos)
+          .slice()
+          .sort((a, b) => V.dist(cue.pos, a.pos) - V.dist(cue.pos, b.pos))
+          .slice(0, 4);
+        for (const ball of thinCandidates) {
+          const toBall = V.norm(V.sub(ball.pos, cue.pos));
+          const perpL = { x: -toBall.y, y: toBall.x };
+          const perpR = { x: toBall.y, y: -toBall.x };
+          for (const perp of [perpL, perpR]) {
+            for (const cutDeg of [64, 72, 77]) {
+              const rad = cutDeg * Math.PI / 180;
+              const ghostPt = {
+                x: ball.pos.x - toBall.x * (COLLISION_DIST_MM * Math.cos(rad)) + perp.x * (COLLISION_DIST_MM * Math.sin(rad)),
+                y: ball.pos.y - toBall.y * (COLLISION_DIST_MM * Math.cos(rad)) + perp.y * (COLLISION_DIST_MM * Math.sin(rad)),
+              };
+              const dir = V.norm(V.sub(ghostPt, cue.pos));
+              const hit = rayFirstBall(cue.pos, dir, objects, new Set([cueBallId]));
+              if (!hit || String(hit.ball.id) !== String(ball.id)) continue;
+              for (const pwr of [42, 58, 72]) {
+                items.push({ kind: 'safety', safetyStyle: 'thin', ball, dir, power: pwr, tip: { x: 0, y: 0 } });
+              }
+            }
+          }
+        }
+      }
+      return items;
+    },
+
+    // v1.9.58：清彩阶段（黄→绿→棕→蓝→粉→黑）专属“正确一侧（Right Side）”走位评分
+    evaluateClearanceSideBonus(pottedKind, cueEnd, nextCutDeg) {
+      if (!cueEnd || !Number.isFinite(cueEnd.x) || !Number.isFinite(cueEnd.y)) return 0;
+      const cut = Number.isFinite(nextCutDeg) ? nextCutDeg : 20;
+      if (pottedKind === 'yellow') {
+        // 黄→绿：停在绿球偏底库/D区内微顺角，方便短拉回棕
+        if (cueEnd.x <= -820 && cueEnd.y <= 140 && cut <= 28) return 85;
+        if (cueEnd.x > -400) return -55;
+      } else if (pottedKind === 'green') {
+        // 绿→棕：停在棕球开球线下方小角度，避免大角度薄切
+        if (cueEnd.x <= -760 && Math.abs(cueEnd.y) <= 340 && cut <= 26) return 85;
+        if (cut > 38) return -60;
+      } else if (pottedKind === 'brown') {
+        // 棕→蓝（清彩枢纽）：停在蓝球下侧/微顺中袋角，严防停成大薄球
+        if (cueEnd.x >= -680 && cueEnd.x <= -80 && Math.abs(cueEnd.y) <= 420 && cut <= 28) return 115;
+        if (cut > 38) return -75;
+      } else if (pottedKind === 'blue') {
+        // 蓝→粉（清台关键）：停在粉球下侧顺推位，重罚跑过粉球高侧反角
+        if (cueEnd.x >= 120 && cueEnd.x <= 840 && cut <= 28) return 115;
+        if (cueEnd.x > 960) return -110;
+      } else if (pottedKind === 'pink') {
+        // 粉→黑：保持黑球自然小角度，不钻底库死角
+        if (cut >= 5 && cut <= 28 && cueEnd.x <= 1560) return 90;
+        if (cueEnd.x > 1630) return -80;
+      }
+      return 0;
+    },
+
+    // 评估母球最终落位健康度（防贴库 / 半贴库 / 贴球 / 后斯诺架杆受阻；职业/大师模糊白线档位加严惩罚）
+    evaluateCueRestHealth(cueEnd, lastBalls, nextAimDir, bounds, assistProfile = null) {
+      if (!cueEnd || !Number.isFinite(cueEnd.x) || !Number.isFinite(cueEnd.y)) return -300;
+      let penalty = 0;
+      const isBlurCue = Boolean(assistProfile && assistProfile.cueLineMode === 'blur');
+
+      // 1. 贴库 / 半贴库惩罚（模糊白线模式下贴库会大幅缩短白线长度）
+      const gapX = Math.max(0, bounds.boundX - Math.abs(cueEnd.x));
+      const gapY = Math.max(0, bounds.boundY - Math.abs(cueEnd.y));
+      const minRailGap = Math.min(gapX, gapY);
+      if (minRailGap < (isBlurCue ? 45 : 30)) penalty -= (isBlurCue ? 280 : 180);
+      else if (minRailGap < (isBlurCue ? 120 : 80)) penalty -= (isBlurCue ? 170 : 65);
+
+      // 2. 贴球 / 半贴球 与 后斯诺（架杆方向受阻）惩罚
+      let minBallDist = Infinity;
+      let nearRedCount = 0;
+      let backSnookered = false;
+      const backDir = nextAimDir ? { x: -nextAimDir.x, y: -nextAimDir.y } : null;
+
+      for (const b of lastBalls || []) {
+        if (!b || b.potted || !b.pos || b.kind === 'cue' || b.isCue) continue;
+        const d = V.dist(cueEnd, b.pos);
+        if (d < minBallDist) minBallDist = d;
+        if (b.kind === 'red' && d < 180) nearRedCount++;
+        if (backDir && d < 140) {
+          const toB = V.norm(V.sub(b.pos, cueEnd));
+          if (V.dot(toB, backDir) > 0.72) backSnookered = true;
+        }
+      }
+
+      if (minBallDist < 65) penalty -= 210;
+      else if (minBallDist < 110) penalty -= 75;
+      if (nearRedCount >= 2) penalty -= 160; // v1.9.55：严防母球卡进两颗红球夹缝断杆
+      if (backSnookered) penalty -= (isBlurCue ? 185 : 130);
+
+      return penalty;
+    },
+
+    // 检查仿真末帧是否误进非目标球（犯规）：
+    // 按 WPBSA 规则，红球阶段合法一杆同时打进多颗红球不犯规；其余任何非目标球或母球进袋均判犯规
+    hasIllegalPot(beforeBalls, afterBalls, targetBallId, cueBallId, allowMultiRed = false, simPottedBallIds = null) {
+      if (!Array.isArray(beforeBalls) || !Array.isArray(afterBalls)) return false;
+      const beforePotted = new Set(beforeBalls.filter((b) => b && b.potted).map((b) => String(b.id)));
+      const kindById = new Map();
+      for (const b of beforeBalls) {
+        if (b && b.id != null) kindById.set(String(b.id), String(b.kind || ''));
+      }
+      const newlyPottedIds = new Set();
+      for (const b of afterBalls) {
+        if (b && b.potted && b.id != null) {
+          const idStr = String(b.id);
+          if (!beforePotted.has(idStr)) newlyPottedIds.add(idStr);
+        }
+      }
+      if (Array.isArray(simPottedBallIds)) {
+        for (const rawId of simPottedBallIds) {
+          const idStr = String(rawId);
+          if (!beforePotted.has(idStr)) newlyPottedIds.add(idStr);
+        }
+      }
+      for (const idStr of newlyPottedIds) {
+        if (cueBallId != null && idStr === String(cueBallId)) return true;
+        if (targetBallId != null && idStr === String(targetBallId)) continue;
+        if (allowMultiRed && kindById.get(idStr) === 'red') continue;
+        return true;
+      }
+      return false;
+    },
+
+    // 构建分帧搜索任务队列（进攻优先 -> 防守做斯诺克 -> 单库镜像解球）
+    startThinking(state) {
+      const cue = getCueBall(state);
+      const objects = activeObjectBalls(state);
+      if (!cue || !cue.pos || !objects.length) {
+        this.phase = 'wait_turn';
+        return;
+      }
+      const pockets = readPockets(state);
+      const bounds = readTableBounds(state);
+      const assistProfile = this.resolveAssistProfile(state);
+      const legalKinds = this.resolveLegalTargetKinds(state);
+      const legalBalls = objects.filter((b) => legalKinds.includes(String(b.kind)));
+      if (!legalBalls.length) {
+        this.phase = 'wait_turn';
+        return;
+      }
+
+      const touchingIds = new Set(
+        ((state.ruleState && state.ruleState.touchingBallIds) || []).map((id) => String(id))
+      );
+
+      // 1) 几何粗筛所有无阻挡可进袋的进攻路线（同时采集诊断日志供 ShotRecorder 导出分析）
+      const attackRoutes = [];
+      const geoRejectLog = [];
+      for (const ball of legalBalls) {
+        if (touchingIds.has(String(ball.id))) {
+          if (ShotRecorder.recording) geoRejectLog.push({ ballId: ball.id, kind: ball.kind, reason: 'touching' });
+          continue; // 贴球不能直接撞击该球
+        }
+        let ballAccepted = 0;
+        let bestReject = null;
+        const noteReject = (priority, info) => {
+          if (!ShotRecorder.recording) return;
+          if (!bestReject || priority > bestReject.priority) bestReject = { priority, ...info };
+        };
+        for (const pk of pockets) {
+          const rawPkPt = pk.opening || pk.center;
+          const isPocketHanger = Boolean(rawPkPt && V.dist(ball.pos, rawPkPt) < 140);
+          const comp = isPocketHanger
+            ? { targetPoint: pk.center || rawPkPt, cushionHug: false }
+            : resolveCompensatedPocketTarget(ball.pos, pk, bounds);
+          const effTarget = comp.targetPoint;
+          const dirToPk = V.norm(V.sub(effTarget, ball.pos));
+          if (V.dot(dirToPk, pk.normal) <= (isPocketHanger ? 0.05 : 0.06)) continue;
+          const rawEv = evaluatePocket(ball.pos, dirToPk, pk, effTarget);
+          const ev = (rawEv && rawEv.confidence >= 0.08)
+            ? rawEv
+            : (isPocketHanger ? { confidence: 0.72 } : rawEv);
+          if (!ev) {
+            noteReject(1, { ballId: ball.id, kind: ball.kind, pocket: pk.label, reason: 'eval-null' });
+            continue;
+          }
+          if (ev.confidence < 0.08) {
+            noteReject(2, { ballId: ball.id, kind: ball.kind, pocket: pk.label, reason: 'low-conf', conf: Number(ev.confidence.toFixed(3)) });
+            continue;
+          }
+
+          const contactG = V.sub(ball.pos, V.scale(dirToPk, COLLISION_DIST_MM));
+          const cueDir = V.norm(V.sub(contactG, cue.pos));
+          const cutDot = V.dot(cueDir, dirToPk);
+          const cutDeg = Math.round(Math.acos(clamp(cutDot, -1, 1)) * 180 / Math.PI);
+          if (cutDot < 0.28) {
+            noteReject(3, { ballId: ball.id, kind: ball.kind, pocket: pk.label, reason: 'cut-too-thin', cutDeg });
+            continue; // 切角 > 73.7° 放弃强攻
+          }
+
+          if (pathBlocked(cue.pos, contactG, objects, ball.id, state.cueBallId)) {
+            noteReject(4, { ballId: ball.id, kind: ball.kind, pocket: pk.label, reason: 'cue-blocked', cutDeg });
+            continue;
+          }
+          if (pathBlocked(ball.pos, effTarget, objects, ball.id, state.cueBallId)) {
+            noteReject(5, { ballId: ball.id, kind: ball.kind, pocket: pk.label, reason: 'obj-blocked', cutDeg });
+            continue;
+          }
+
+          // v1.9.44：官方绿色目标球瞄准线准入门控（无绿线转防守；母球-目标球-袋口三点一线 ≤ 3° 允许例外直攻）
+          const cutDegExact = Math.acos(clamp(cutDot, -1, 1)) * 180 / Math.PI;
+          const elig = this.checkAttackEligibility(cue.pos, contactG, cutDegExact, assistProfile, objects, bounds);
+          if (!elig.eligible) {
+            noteReject(5.5, {
+              ballId: ball.id,
+              kind: ball.kind,
+              pocket: pk.label,
+              reason: !elig.cueLineReachable ? 'cue-line-too-short' : 'no-green-line',
+              cutDeg,
+              cueDist: Math.round(elig.cueDist),
+              maxAllowedMm: Math.round(elig.maxMm),
+              effCueLineMm: elig.effCueLineMm,
+              greenLineMaxMm: assistProfile.greenLineMaxMm,
+            });
+            continue;
+          }
+
+          const basePwr = calculateRecommendedPower(cue.pos, contactG, ball.pos, effTarget, cueDir, { x: 0, y: 0 }, 0);
+          const minPwr = ensureDailyPotPower(cue.pos, contactG, ball.pos, effTarget, cueDir, basePwr, null, ball.id, false);
+          if (minPwr > 100) {
+            noteReject(6, { ballId: ball.id, kind: ball.kind, pocket: pk.label, reason: 'power-gt-100', cutDeg, minPwr });
+            continue;
+          }
+
+          const distObj = V.dist(ball.pos, effTarget);
+          const mode147LongEntry = Boolean(
+            this.isMode147Enabled() &&
+            legalKinds.length === 1 && legalKinds[0] === 'red' &&
+            cue && cue.pos && cue.pos.x < 0 &&
+            ball && ball.pos && ball.pos.x >= -150
+          );
+          const feas = this.evaluateHumanShotFeasibility({
+            cuePos: cue.pos,
+            cueDist: elig.cueDist,
+            pocketDist: distObj,
+            cutDeg: cutDegExact,
+            pocketLabel: pk.label,
+            bounds,
+            activeBallCount: objects.length,
+            mode147LongEntry,
+          });
+          if (!feas.ok) {
+            noteReject(5.8, {
+              ballId: ball.id,
+              kind: ball.kind,
+              pocket: pk.label,
+              reason: feas.reason,
+              cutDeg,
+              cueDist: Math.round(elig.cueDist),
+              pocketDist: Math.round(distObj),
+            });
+            continue;
+          }
+
+          const geoScore = (ev.confidence * 3.5) + (cutDot * 4.0) - (distObj / 3800) - (elig.collinearBypass ? 0.35 : 0);
+          ballAccepted++;
+          attackRoutes.push({
+            ball, pocket: pk, contactG, cueDir, effTarget, cutDot, cutDeg,
+            minPwr, geoScore, cushionHug: comp.cushionHug,
+            cueDist: Math.round(elig.cueDist),
+            pocketDist: Math.round(distObj),
+            greenLineVisible: elig.greenLineVisible,
+            collinearBypass: elig.collinearBypass,
+          });
+        }
+        if (ShotRecorder.recording && ballAccepted === 0 && bestReject) {
+          const { priority, ...rest } = bestReject;
+          geoRejectLog.push(rest);
+        }
+      }
+      // v1.9.52：围黑球上半区纪律判定 + v1.9.54：147 满分围黑模式（修复打完第15红后的最后一次选彩误关147问题）
+      const activeRedsCount = objects.filter((b) => b && b.kind === 'red').length;
+      const hasBlackOnTable = objects.some((b) => b && b.kind === 'black');
+      const isRedTurn = legalKinds.length === 1 && legalKinds[0] === 'red';
+      const isColorChoiceTurn = Boolean(!isRedTurn && legalKinds.length > 1 && legalKinds.includes('black'));
+      const mode147Active = Boolean(this.isMode147Enabled() && hasBlackOnTable && (activeRedsCount > 0 || isColorChoiceTurn));
+      const lineupInfo = this.detectLineupPattern(objects);
+      const upperHalfRedRoutes = attackRoutes.filter((r) => r.ball && r.ball.kind === 'red' && r.ball.pos && r.ball.pos.x >= 0);
+      const blackZoneActive = Boolean(
+        isRedTurn &&
+        activeRedsCount >= 2 &&
+        cue && cue.pos && cue.pos.x >= -150 &&
+        upperHalfRedRoutes.length > 0
+      );
+      if (blackZoneActive || (mode147Active && isRedTurn)) {
+        for (const r of attackRoutes) {
+          if (r.ball && r.ball.pos) {
+            if (mode147Active && V.dist(r.ball.pos, SNOOKER_COLOR_SPOTS.black) < 165) {
+              r.geoScore += 1.4; // 优先清理压占黑球点的障碍红球
+            } else if (mode147Active && r.ball.pos.x >= 1250) {
+              r.geoScore += 1.1; // 优先清理黑球下方/底袋通道孤红
+            } else if (r.ball.pos.x >= 450) {
+              r.geoScore += mode147Active ? 1.1 : 0.9;
+            } else if (r.ball.pos.x >= 0) {
+              r.geoScore += 0.5;
+            } else if (r.ball.pos.x < -150) {
+              r.geoScore -= mode147Active ? 1.2 : 0.9;
+            }
+          }
+        }
+      }
+      // v1.9.55：蛇彩/中轴红球列端头顺序推进加分（从黑球端逐颗往蓝球端清，避免跳打中间撞散队列）
+      if (lineupInfo.isLineup && isRedTurn && lineupInfo.orderedRedIds.length) {
+        for (const r of attackRoutes) {
+          if (!r.ball || r.ball.kind !== 'red') continue;
+          const rank = lineupInfo.orderedRedIds.indexOf(String(r.ball.id));
+          if (rank === 0) r.geoScore += 1.6;
+          else if (rank === 1) r.geoScore += 0.9;
+          else if (rank >= 4) r.geoScore -= 0.7;
+        }
+      }
+      attackRoutes.sort((a, b) => b.geoScore - a.geoScore);
+
+      const queue = [];
+      // v1.9.53：147 模式下彩球轮次强制优先仅算黑球；其余彩球放入 fallbackColorRoutes 仅当黑球无解时优雅降级
+      let fallbackColorRoutes = [];
+      let topAttack;
+      if (mode147Active && !isRedTurn && legalKinds.includes('black')) {
+        const blackRoutes = attackRoutes.filter((r) => r.ball && r.ball.kind === 'black');
+        const otherColorRoutes = attackRoutes.filter((r) => r.ball && r.ball.kind !== 'black');
+        if (blackRoutes.length > 0) {
+          topAttack = blackRoutes.slice(0, 4);
+          fallbackColorRoutes = otherColorRoutes.slice(0, 4);
+        } else {
+          topAttack = attackRoutes.slice(0, 6);
+        }
+      } else {
+        topAttack = attackRoutes.slice(0, 6);
+      }
+      // 杆法网格：严格落在 0.5 模长圆盘内，覆盖中杆 / +y / -y / 左塞 / 右塞（由同源物理引擎自动决定正负号优劣）
+      const tipGrid = [
+        { x: 0, y: 0 },
+        { x: 0, y: 0.34 },
+        { x: 0, y: -0.34 },
+        { x: 0.24, y: 0 },
+        { x: -0.24, y: 0 },
+      ];
+
+      // v1.9.55：零侧塞精细纵向高低杆网格（优先纯高低杆+自然吃库控球）
+      const fineTipGrid = [
+        { x: 0, y: 0 },
+        { x: 0, y: 0.16 },
+        { x: 0, y: -0.16 },
+        { x: 0, y: 0.32 },
+        { x: 0, y: -0.32 },
+      ];
+      for (const r of topAttack) {
+        // 向下扩展轻推防晃袋档位 + 标准 + 中轻控位档 + 中大力走位，提高把母球停在下一杆绿线安全区内的命中率
+        const p0 = clamp(r.minPwr - 8, 22, 100);
+        const p1 = clamp(r.minPwr + 2, 22, 100);
+        const pMid = clamp(r.minPwr + 9, 24, 100);
+        const p2 = clamp(r.minPwr + 18, 28, 100);
+        const powers = [...new Set([p0, p1, p2])];
+        for (const pwr of powers) {
+          for (const tip of tipGrid) {
+            queue.push({ kind: 'attack', route: r, power: pwr, tip, dirOverride: null, dirOffsetDeg: 0 });
+          }
+        }
+        if (!powers.includes(pMid)) {
+          for (const tip of fineTipGrid) {
+            queue.push({ kind: 'attack', route: r, power: pMid, tip, dirOverride: null, dirOffsetDeg: 0 });
+          }
+        }
+        // v1.9.55：147 / 蛇彩模式加密零侧塞精细控力网格与后段两库转移力度
+        if (mode147Active || lineupInfo.isLineup) {
+          const pFine = clamp(r.minPwr + 5, 22, 100);
+          if (!powers.includes(pFine) && pFine !== pMid) {
+            for (const tip of fineTipGrid) {
+              queue.push({ kind: 'attack', route: r, power: pFine, tip, dirOverride: null, dirOffsetDeg: 0 });
+            }
+          }
+          const isBackSectionRed = Boolean(isRedTurn && r.ball && r.ball.pos && r.ball.pos.x < 200);
+          if ((!isRedTurn && r.ball && r.ball.kind === 'black' && activeRedsCount > 0) || isBackSectionRed) {
+            // 后段远端红球两库回黑球 / 黑球 K 红球堆，追加中高力度纯高低杆档
+            const pTrans = isBackSectionRed
+              ? clamp(r.minPwr + 28, 54, 86)
+              : clamp(r.minPwr + 28, 58, 86);
+            if (!powers.includes(pTrans)) {
+              for (const tip of fineTipGrid) {
+                queue.push({ kind: 'attack', route: r, power: pTrans, tip, dirOverride: null, dirOffsetDeg: 0 });
+              }
+            }
+          }
+        }
+        // v1.9.57：最后一颗红球后的彩球回合（第15颗黑球→黄球跨台过渡），全面放开 48~94% 高力度与顺塞绕台网格
+        if (!isRedTurn && isColorChoiceTurn && activeRedsCount === 0) {
+          const yellowTransPowers = [48, 60, 72, 84, 94].filter((p) => p >= clamp(r.minPwr, 22, 94));
+          const yellowTransTips = [
+            { x: 0, y: 0 },
+            { x: 0, y: 0.34 },
+            { x: 0, y: -0.34 },
+            { x: 0.24, y: 0.24 },
+            { x: -0.24, y: 0.24 },
+            { x: 0.24, y: -0.24 },
+            { x: -0.24, y: -0.24 },
+          ];
+          for (const pwr of yellowTransPowers) {
+            for (const tip of yellowTransTips) {
+              queue.push({ kind: 'attack', route: r, power: pwr, tip, dirOverride: null, dirOffsetDeg: 0 });
+            }
+          }
+        }
+      }
+
+      // 2) 检查是否被做斯诺克（是否至少能直线看到一颗合法球）
+      let canDirectHitAny = false;
+      const directLegalTargets = [];
+      for (const ball of legalBalls) {
+        const baseDir = V.norm(V.sub(ball.pos, cue.pos));
+        const baseAng = Math.atan2(baseDir.y, baseDir.x);
+        const offsets = [0, -0.025, 0.025, -0.055, 0.055, -0.09, 0.09];
+        for (const da of offsets) {
+          const d = { x: Math.cos(baseAng + da), y: Math.sin(baseAng + da) };
+          const hit = rayFirstBall(cue.pos, d, objects, new Set([state.cueBallId]));
+          if (hit && String(hit.ball.id) === String(ball.id)) {
+            canDirectHitAny = true;
+            directLegalTargets.push({ ball, dir: d });
+            if (directLegalTargets.length >= 10) break;
+          }
+        }
+      }
+
+      // 2.5) 贴球（Touching Ball）合法脱离防守：母球紧贴合法目标球时，朝远离该球方向轻推即已算合法击中
+      const touchingLegalBall = legalBalls.find((b) => touchingIds.has(String(b.id))) || null;
+      if (touchingLegalBall) {
+        const awayBase = V.norm(V.sub(cue.pos, touchingLegalBall.pos));
+        const awayAng = Math.atan2(awayBase.y, awayBase.x);
+        for (const deg of [-35, 0, 35]) {
+          const ang = awayAng + (deg * Math.PI / 180);
+          queue.push({
+            kind: 'safety',
+            ball: touchingLegalBall,
+            dir: { x: Math.cos(ang), y: Math.sin(ang) },
+            power: 24,
+            tip: { x: 0, y: 0 },
+            isTouchingPlayAway: true,
+          });
+        }
+      }
+
+      // 2.8) 斯诺克标准开球（Break-off）专项队列：薄擦红球堆最外侧角红球，母球绕库回开球区底库，尽量不炸散红球堆
+      const isBreakOff = this.isOpeningBreakState(state, objects);
+      if (isBreakOff && topAttack.length === 0) {
+        const reds = objects.filter((b) => b && !b.potted && b.kind === 'red' && b.pos);
+        const topCornerRed = reds.reduce((best, b) => (!best || b.pos.y > best.pos.y ? b : best), null);
+        const botCornerRed = reds.reduce((best, b) => (!best || b.pos.y < best.pos.y ? b : best), null);
+        const cornerReds = [topCornerRed, botCornerRed].filter(Boolean);
+        const breakPowers = [48, 58, 68, 78];
+        for (const cr of cornerReds) {
+          const sideSign = cr.pos.y >= 0 ? 1 : -1;
+          const toBall = V.norm(V.sub(cr.pos, cue.pos));
+          let perpOut = { x: -toBall.y, y: toBall.x };
+          if (perpOut.y * sideSign < 0) perpOut = { x: toBall.y, y: -toBall.x };
+          for (const cutDeg of [56, 62, 68, 73, 77]) {
+            const rad = cutDeg * Math.PI / 180;
+            const ghostPt = {
+              x: cr.pos.x - toBall.x * (COLLISION_DIST_MM * Math.cos(rad)) + perpOut.x * (COLLISION_DIST_MM * Math.sin(rad)),
+              y: cr.pos.y - toBall.y * (COLLISION_DIST_MM * Math.cos(rad)) + perpOut.y * (COLLISION_DIST_MM * Math.sin(rad)),
+            };
+            const dir = V.norm(V.sub(ghostPt, cue.pos));
+            const hit = rayFirstBall(cue.pos, dir, objects, new Set([state.cueBallId]));
+            if (!hit || hit.ball.kind !== 'red') continue;
+            for (const pwr of breakPowers) {
+              for (const tip of [{ x: 0, y: 0 }, { x: sideSign * 0.22, y: 0 }, { x: 0, y: 0.2 }]) {
+                queue.push({ kind: 'safety', isBreakOff: true, ball: hit.ball, dir, power: pwr, tip });
+              }
+            }
+          }
+        }
+      }
+
+      // 3) 若进攻候选很少或为空（非开球局），追加职业级防守队列（标准遏制 + 极薄回底库 Thin Safety + 死力轻贴球 Roll-Up）；若完全看不到合法球，追加单库镜像解球队列
+      if (!isBreakOff && canDirectHitAny && topAttack.length <= 2) {
+        const proSafeties = this.buildProSafetyItems(cue, objects, legalBalls, directLegalTargets, state.cueBallId);
+        for (const sf of proSafeties) queue.push(sf);
+      } else if (!canDirectHitAny) {
+        // 被做斯诺克：四面库边单库镜像解球搜索
+        const bX = bounds.boundX;
+        const bY = bounds.boundY;
+        const mirrors = (p) => [
+          { x: p.x, y: -2 * bY - p.y },
+          { x: p.x, y: 2 * bY - p.y },
+          { x: -2 * bX - p.x, y: p.y },
+          { x: 2 * bX - p.x, y: p.y },
+        ];
+        for (const ball of legalBalls.slice(0, 4)) {
+          for (const mp of mirrors(ball.pos)) {
+            const baseDir = V.norm(V.sub(mp, cue.pos));
+            const baseAng = Math.atan2(baseDir.y, baseDir.x);
+            for (const deg of [-3, -1.5, 0, 1.5, 3]) {
+              const ang = baseAng + (deg * Math.PI / 180);
+              const dir = { x: Math.cos(ang), y: Math.sin(ang) };
+              // 确保出杆首段先撞库而不是撞到障碍球
+              const railHit = rayRailHit(cue.pos, dir, bX, bY, pockets);
+              const ballHit = rayFirstBall(cue.pos, dir, objects, new Set([state.cueBallId]));
+              if (!railHit || (ballHit && ballHit.tHit < railHit.t)) continue;
+              for (const pwr of [42, 60, 78]) {
+                queue.push({ kind: 'escape', ball, dir, power: pwr, tip: { x: 0, y: 0 } });
+              }
+            }
+          }
+        }
+      }
+
+      this._thinkJob = {
+        queue,
+        idx: 0,
+        bestAttack: null,
+        bestSafety: null,
+        bestEscape: null,
+        startedAt: performance.now(),
+        state,
+        cue,
+        objects,
+        pockets,
+        bounds,
+        legalKinds,
+        legalBalls,
+        legalBallIds: new Set(legalBalls.map((b) => String(b.id))),
+        topAttack,
+        assistProfile,
+        packBefore: this.analyzePackSplitNeed(objects),
+        blackZoneActive,
+        mode147Active,
+        isColorChoiceTurn,
+        lineupInfo,
+        activeRedsCount,
+        fallbackColorRoutes,
+        blackExtraRetryAppended: false,
+        fallbackColorsAppended: false,
+        fineRefineAppended: false,
+        topCoarseSeeds: [],
+        beamPool: [],
+        ply2Appended: false,
+        ply2Resolved: false,
+        ply2Beams: [],
+        ply2Summary: null,
+        verticalAngle: (typeof getCueElevation === 'function') ? getCueElevation(state) : 0,
+        routeZeroPassed: new Set(),
+        microRetryAppended: false,
+        canDirectHitAny,
+        directLegalTargets,
+        safetyAppended: Boolean(canDirectHitAny && topAttack.length <= 2),
+        diag: ShotRecorder.recording ? {
+          ruleState: ShotRecorder.snapshotRuleState(state),
+          assistTier: assistProfile.id,
+          assistTierLabel: assistProfile.label,
+          assistTierSource: assistProfile.source,
+          assistDetectMatch: assistProfile.detectMatch || 'none',
+          cueLineMaxMm: Number.isFinite(assistProfile.cueLineMaxMm) ? assistProfile.cueLineMaxMm : null,
+          greenLineMaxMm: assistProfile.greenLineMaxMm,
+          legalBallCount: legalBalls.length,
+          legalBalls: legalBalls.map((b) => ({ id: b.id, kind: b.kind })),
+          geoAcceptedCount: attackRoutes.length,
+          geoRejects: geoRejectLog,
+          topAttackCandidates: topAttack.map((r) => ({
+            ballId: r.ball.id,
+            kind: r.ball.kind,
+            pocket: r.pocket.label,
+            cutDeg: r.cutDeg,
+            minPwr: r.minPwr,
+            geoScore: Number(r.geoScore.toFixed(2)),
+          })),
+          simAttackStats: {},
+          simSafetyTrials: 0,
+          simEscapeTrials: 0,
+        } : null,
+      };
+      this.phase = 'thinking';
+      this.statusText = `🤖 人机思考中 (0/${queue.length})...`;
+    },
+
+    // 每帧最多跑 2~3 次仿真（预算 <= 10ms），彻底避免画面卡顿
+    stepThinking() {
+      const job = this._thinkJob;
+      if (!job) {
+        this.phase = 'wait_turn';
+        return;
+      }
+      if (engineSim.status !== 'ready' || !engineSim.fn) {
+        // 引擎未就绪时直接退回最佳几何进攻路线
+        const fallback = job.queue.find((q) => q.kind === 'attack');
+        this._thinkJob = null;
+        if (fallback) {
+          this.executeDecision({
+            kind: 'attack',
+            ball: fallback.route.ball,
+            pocket: fallback.route.pocket,
+            dir: fallback.route.cueDir,
+            power: fallback.power,
+            tip: { x: 0, y: 0 },
+            score: 0,
+          }, job.state);
+        } else {
+          this.stop('物理引擎尚未就绪，已暂停人机代打');
+        }
+        return;
+      }
+
+      const sliceStart = performance.now();
+      let ran = 0;
+
+      while (job.idx < job.queue.length && ran < 3 && (performance.now() - sliceStart) < 10) {
+        const item = job.queue[job.idx++];
+        ran++;
+
+        // 若已经找到不断杆的优质进攻叫位方案（含 +600 不断杆基座），提前剪枝跳过防守/解球队列（绝不跳过 ply2 前瞻）
+        if ((item.kind === 'safety' || item.kind === 'escape') && job.bestAttack && job.bestAttack.score > 580) {
+          continue;
+        }
+
+        // v1.9.59 Stage 3：真物理 2-Ply 前瞻仿真分支（基于 Ply-1 真实末帧台面 S1 模拟下一杆并评估第 3 杆衔接）
+        if (item.kind === 'ply2') {
+          const beam = job.ply2Beams && job.ply2Beams[item.beamIdx];
+          if (!beam || !item.simState1 || !item.route2) continue;
+          beam.ply2Trials++;
+          let res2 = null;
+          try {
+            const payload2 = engineSim.buildPayload(item.simState1, {
+              direction: item.route2.cueDir,
+              power: item.power,
+              tip: item.tip,
+              verticalAngle: 0,
+            });
+            res2 = engineSim.run(payload2);
+          } catch (_) {
+            continue;
+          }
+          if (!res2 || !res2.hit) continue;
+          const r2 = item.route2;
+          if (String(res2.targetId) !== String(r2.ball.id)) continue;
+          if (!res2.potted || res2.cuePotted) continue;
+          const lastBalls2 = Array.isArray(res2.lastBalls) ? res2.lastBalls : [];
+          const isRed2 = String(r2.ball.kind) === 'red';
+          if (this.hasIllegalPot(item.simState1.balls, lastBalls2, r2.ball.id, item.simState1.cueBallId, isRed2, res2.pottedBallIds)) continue;
+          const pkRisk2 = this.evaluateCuePocketRisk(res2.cuePath, res2.cueEnd, job.pockets);
+          if (pkRisk2.reject) continue;
+
+          beam.ply2Passed++;
+          const evalBalls2 = this.respotColorInBalls(item.simState1, lastBalls2, r2.ball);
+          const rawNext3 = this.predictNextTurnKinds(item.simState1, String(r2.ball.kind), evalBalls2);
+          const next3Kinds = (job.mode147Active && isRed2 && rawNext3.includes('black')) ? ['black'] : rawNext3;
+
+          let ply2Score = (r2.geoScore * 15) - pkRisk2.penalty;
+          let next3AimDir = null;
+          if (next3Kinds.length) {
+            const pack2 = this.analyzePackSplitNeed(evalBalls2);
+            const flowCtx2 = {
+              ...pack2,
+              mode147Active: Boolean(job.mode147Active),
+              isLineup: Boolean(job.lineupInfo && job.lineupInfo.isLineup),
+            };
+            const next3Eval = this.evaluateTableAttackPotential(
+              res2.cueEnd, evalBalls2, next3Kinds, job.pockets, job.bounds, job.assistProfile, flowCtx2
+            );
+            next3AimDir = next3Eval.bestAimDir;
+            if (next3Eval.hasPot) {
+              ply2Score += 520 + (next3Eval.bestScore * 0.8);
+            } else if (next3Eval.canSeeAny) {
+              ply2Score -= 200;
+            } else {
+              ply2Score -= 420;
+            }
+            // 非炸球局面下，Ply-2 也严惩二次碰撞，避免选出下一杆必撞散球形的走位
+            if (!pack2.needPackSplit && res2.cueNextBallId != null) {
+              ply2Score -= 380;
+            }
+          } else {
+            // 第 2 杆即完成清台！
+            ply2Score += 750;
+          }
+          ply2Score += this.evaluateCueRestHealth(res2.cueEnd, evalBalls2, next3AimDir, job.bounds, job.assistProfile) * 0.6;
+          if (ply2Score > beam.ply2BestScore) {
+            beam.ply2BestScore = ply2Score;
+          }
+          continue;
+        }
+
+        const dir = item.kind === 'attack' ? (item.dirOverride || item.route.cueDir) : item.dir;
+        let res = null;
+        try {
+          const payload = engineSim.buildPayload(job.state, {
+            direction: dir,
+            power: item.power,
+            tip: item.tip,
+            verticalAngle: Number.isFinite(job.verticalAngle) ? job.verticalAngle : 0,
+          });
+          res = engineSim.run(payload);
+        } catch (_) {
+          continue;
+        }
+        if (!res) continue;
+
+        const lastBalls = Array.isArray(res.lastBalls) ? res.lastBalls : [];
+
+        if (item.kind === 'attack') {
+          const r = item.route;
+          const isRedShot = String(r.ball.kind) === 'red';
+          let stat = null;
+          if (job.diag) {
+            const skey = `${r.ball.kind}#${r.ball.id}->${r.pocket.label}`;
+            stat = job.diag.simAttackStats[skey];
+            if (!stat) {
+              stat = { trials: 0, passed: 0, noHit: 0, wrongTarget: 0, notPotted: 0, cuePotted: 0, illegalPot: 0, sampleReject: null };
+              job.diag.simAttackStats[skey] = stat;
+            }
+            stat.trials++;
+          }
+          const logRej = (code) => {
+            if (!stat) return;
+            stat[code] = (stat[code] || 0) + 1;
+            if (!stat.sampleReject) {
+              const tEnd = Array.isArray(res.targetPath) && res.targetPath.length
+                ? res.targetPath[res.targetPath.length - 1] : null;
+              stat.sampleReject = {
+                code,
+                power: item.power,
+                tip: item.tip,
+                resHit: Boolean(res.hit),
+                resTargetId: res.targetId ?? null,
+                expectedTargetId: r.ball.id,
+                resPotted: Boolean(res.potted),
+                resCuePotted: Boolean(res.cuePotted),
+                targetEnd: tEnd ? { x: Math.round(tEnd.x), y: Math.round(tEnd.y) } : null,
+                pocketOpening: r.effTarget ? { x: Math.round(r.effTarget.x), y: Math.round(r.effTarget.y) } : null,
+              };
+            }
+          };
+          // 硬性一票否决：必须首碰目标球、必须进袋、绝不摔袋、绝不误进非目标球（红球阶段允许合法多进红球）
+          if (!res.hit) { logRej('noHit'); continue; }
+          if (String(res.targetId) !== String(r.ball.id)) { logRej('wrongTarget'); continue; }
+          if (!res.potted) { logRej('notPotted'); continue; }
+          if (res.cuePotted) { logRej('cuePotted'); continue; }
+          if (this.hasIllegalPot(job.state.balls, lastBalls, r.ball.id, job.state.cueBallId, isRedShot, res.pottedBallIds)) { logRej('illegalPot'); continue; }
+          // v1.9.54：第一道防摔袋保险 — 拦截母球轨迹贴袋口擦边(<72mm)的高危走位
+          const cuePocketRisk = this.evaluateCuePocketRisk(res.cuePath, res.cueEnd, job.pockets);
+          if (cuePocketRisk.reject) { logRej('cuePocketRisk'); continue; }
+          if (stat) stat.passed++;
+          const dirOffsetDeg = Number(item.dirOffsetDeg) || 0;
+          // v1.9.52/v1.9.57：过滤极大力(>=86%)叠加明显偏塞(|tip.x|>=0.25)的高难“机器发力”球（147黑球K红球堆 & 第15黑转黄球跨台过渡除外）
+          const is147BlackSplit = Boolean(job.mode147Active && !isRedShot && String(r.ball.kind) === 'black' && job.packBefore && job.packBefore.needPackSplit);
+          const is15thColorTransition = Boolean(!isRedShot && job.isColorChoiceTurn && job.activeRedsCount === 0);
+          if (!is147BlackSplit && !is15thColorTransition && (r.cutDeg > 38 || (r.cueDist || 0) > 1200) && item.power >= 86 && Math.abs(Number(item.tip && item.tip.x) || 0) >= 0.25) {
+            logRej('inhumanPowerSpin');
+            continue;
+          }
+          if (dirOffsetDeg === 0 && job.routeZeroPassed) {
+            job.routeZeroPassed.add(`${r.ball.id}->${r.pocket.label}`);
+          }
+
+          // 红彩交替阶段模拟彩球复位，确保下一杆红球/黄球叫位与障碍评估准确
+          const evalBalls = this.respotColorInBalls(job.state, lastBalls, r.ball);
+          const rawNextKinds = this.predictNextTurnKinds(job.state, String(r.ball.kind), evalBalls);
+          // v1.9.53：147 模式下打红球时，下一杆叫位严格只看黑球，迫使母球精准走位到黑球黄金围球区
+          const nextKinds = (job.mode147Active && isRedShot && rawNextKinds.includes('black'))
+            ? ['black']
+            : rawNextKinds;
+          let posScore = 0;
+          let nextAimDir = null;
+          let hasNextPot = false;
+          if (nextKinds.length) {
+            const flowCtx = {
+              ...this.analyzePackSplitNeed(evalBalls),
+              mode147Active: Boolean(job.mode147Active),
+              isLineup: Boolean(job.lineupInfo && job.lineupInfo.isLineup),
+            };
+            const nextEval = this.evaluateTableAttackPotential(res.cueEnd, evalBalls, nextKinds, job.pockets, job.bounds, job.assistProfile, flowCtx);
+            nextAimDir = nextEval.bestAimDir;
+            hasNextPot = Boolean(nextEval.hasPot);
+            if (nextEval.hasPot) {
+              // 不断杆第一梯队基座 (+600)：红→彩 / 彩→红 / 清彩顺接绝对优先于孤立进袋
+              posScore += 600 + nextEval.bestScore;
+
+              // v1.9.58 模块一：顺线走位（Into-the-Line）容错率加减分
+              if (nextAimDir && Array.isArray(res.cuePath) && res.cuePath.length >= 2) {
+                const pEnd = res.cuePath[res.cuePath.length - 1];
+                let pPrev = null;
+                for (let pi = res.cuePath.length - 2; pi >= 0; pi--) {
+                  if (V.dist(res.cuePath[pi], pEnd) >= 25) {
+                    pPrev = res.cuePath[pi];
+                    break;
+                  }
+                }
+                if (pPrev) {
+                  const cueFinalDir = V.norm(V.sub(pEnd, pPrev));
+                  const lineAlign = Math.abs(V.dot(cueFinalDir, nextAimDir));
+                  if (lineAlign >= 0.75) posScore += 90;       // 顺着下一杆瞄准线进入，力度容错极高
+                  else if (lineAlign >= 0.55) posScore += 35;  // 斜顺线
+                  else if (lineAlign <= 0.35) posScore -= 65;  // 纯横穿瞄准线，力度稍偏即丢角
+                }
+              }
+
+              // v1.9.58 模块二：多选区保险球（Options）加分（打彩球回红球区时，能同时叫到多颗红球更稳）
+              if (nextKinds.includes('red') && Number.isFinite(nextEval.playableBallCount)) {
+                if (nextEval.playableBallCount >= 3) posScore += 90;
+                else if (nextEval.playableBallCount === 2) posScore += 55;
+              }
+
+              // v1.9.58 模块三：清彩阶段（黄→绿→棕→蓝→粉→黑）专属“正确一侧（Right Side）”通道加减分
+              if (job.activeRedsCount === 0 && !job.isColorChoiceTurn && !isRedShot) {
+                posScore += this.evaluateClearanceSideBonus(String(r.ball.kind), res.cueEnd, nextEval.bestCutDeg);
+              }
+            } else {
+              // v1.9.57：下一杆无直进机会时，用连续距离梯度替代悬崖式固定扣分，避免跨台叫黄球时轻推原地躺平
+              let minDistToNext = Infinity;
+              if (res.cueEnd && Array.isArray(evalBalls)) {
+                for (const nb of evalBalls) {
+                  if (!nb || nb.potted || !nb.pos || !nextKinds.includes(String(nb.kind))) continue;
+                  const d = V.dist(res.cueEnd, nb.pos);
+                  if (d < minDistToNext) minDistToNext = d;
+                }
+              }
+              const proxPenalty = Number.isFinite(minDistToNext) ? Math.min(260, minDistToNext / 10) : 180;
+              let baulkApproachBonus = 0;
+              if (res.cueEnd && nextKinds.length === 1 &&
+                  (nextKinds[0] === 'yellow' || nextKinds[0] === 'green' || nextKinds[0] === 'brown')) {
+                if (res.cueEnd.x < 250) {
+                  baulkApproachBonus = Math.min(110, (250 - res.cueEnd.x) / 10);
+                }
+              }
+              if (nextEval.canSeeAny) {
+                posScore += (-140 - proxPenalty + baulkApproachBonus);
+              } else {
+                posScore += (-460 - (proxPenalty * 0.5) + (baulkApproachBonus * 0.5)); // 自做斯诺克依旧重罚
+              }
+            }
+
+            // v1.9.53/v1.9.56：147 模式红球叫黑球“黄金围球区”+ 严防死直黑球(<4.5°) + 第15红转黄球衔接
+            if (job.mode147Active && isRedShot && res.cueEnd) {
+              const bSpot = SNOOKER_COLOR_SPOTS.black;
+              const dToBlack = V.dist(res.cueEnd, bSpot);
+              const nextCutDeg = Number.isFinite(nextEval.bestCutDeg) ? nextEval.bestCutDeg : 15;
+              if (nextEval.hasPot) {
+                if (nextCutDeg < 4.5) {
+                  // 死直黑球会导致黑球打完无角度转中台（被迫贴库断杆），取消黄金区加分并重罚
+                  posScore -= 220;
+                } else {
+                  if (dToBlack >= 320 && dToBlack <= 780 && res.cueEnd.x <= 1560) posScore += 160;
+                  else if (dToBlack >= 220 && dToBlack <= 1050 && res.cueEnd.x <= 1600) posScore += 70;
+                  else if (dToBlack > 1250) posScore -= 140;
+                  if (nextCutDeg >= 7 && nextCutDeg <= 24) posScore += 65; // 理想围黑微角度额外奖励
+                }
+              }
+              if (res.cueEnd.x > 1630) posScore -= 160; // 严防母球钻入黑球底库死角
+              // 最后 1 颗红球：优先让母球留在黑球左侧，方便第 15 颗黑球顺势过渡到下半区叫黄球
+              if (job.activeRedsCount === 1 && res.cueEnd.x < bSpot.x - 160) {
+                posScore += 90;
+              }
+            }
+
+            // K 球效果评估：当处于需要 K 球局面且本杆母球成功 K 动了红球堆时，奖励 K 出顺角位好球
+            if (job.packBefore && job.packBefore.needPackSplit && !isRedShot) {
+              let movedReds = 0;
+              for (const bBefore of (job.state.balls || [])) {
+                if (!bBefore || bBefore.potted || bBefore.kind !== 'red' || !bBefore.pos) continue;
+                const bAfter = lastBalls.find((x) => x && !x.potted && String(x.id) === String(bBefore.id) && x.pos);
+                if (bAfter && V.dist(bBefore.pos, bAfter.pos) > 25) movedReds++;
+              }
+              if (movedReds >= 2) {
+                const is147K = Boolean(job.mode147Active && String(r.ball.kind) === 'black');
+                if (nextEval.hasPot && nextEval.isNaturalFlow) posScore += (is147K ? 260 : 140);
+                else if (nextEval.hasPot) posScore += (is147K ? 140 : 55);
+                else posScore -= 80;
+              }
+            }
+          } else {
+            // 清台最后一颗黑球直接给第一梯队满额奖励
+            hasNextPot = true;
+            posScore += 900;
+          }
+
+          // 彩球分值加权（147 模式下给黑球压倒性权重 +1200，能打黑绝不打粉/蓝）
+          let colorValueBonus = (!isRedShot && job.legalKinds.length > 1)
+            ? ((SNOOKER_COLOR_VALUES[r.ball.kind] || 2) * 4)
+            : 0;
+          if (job.mode147Active && !isRedShot && String(r.ball.kind) === 'black') {
+            colorValueBonus += 1200;
+          }
+          // 147 模式优先清理压占黑球置球点的红球 (+260)
+          let blackSpotClearBonus = 0;
+          if (job.mode147Active && isRedShot && r.ball && r.ball.pos &&
+              V.dist(r.ball.pos, SNOOKER_COLOR_SPOTS.black) < 165) {
+            blackSpotClearBonus = 260;
+          }
+          // 母球落位健康度（防贴库 / 贴球 / 后斯诺）+ 袋口危险走廊风险惩罚
+          const healthPenalty = this.evaluateCueRestHealth(res.cueEnd, evalBalls, nextAimDir, job.bounds, job.assistProfile) + cuePocketRisk.penalty;
+          // v1.9.55：零侧塞优先 + 强侧塞加重扣分 + 非K球/非远端转移控力约束 + 非K球禁乱撞其他红球
+          const absSideTip = Math.abs(Number(item.tip && item.tip.x) || 0);
+          const absVertTip = Math.abs(Number(item.tip && item.tip.y) || 0);
+          const zeroSideBonus = absSideTip < 0.05 ? 35 : 0;
+          const tipCost = (absSideTip * 65) + (absVertTip * 16);
+          const allowHighPower = Boolean(
+            is147BlackSplit ||
+            is15thColorTransition ||
+            (isRedShot && r.ball && r.ball.pos && r.ball.pos.x < 200)
+          );
+          const powerCost = is15thColorTransition
+            ? (item.power > 92 ? (item.power - 92) * 0.8 : 0)
+            : (allowHighPower
+              ? (item.power > 84 ? (item.power - 84) * 1.2 : 0)
+              : (item.power > 72 ? (item.power - 72) * 2.0 : 0));
+          let redDisturbPenalty = 0;
+          if (!(job.packBefore && job.packBefore.needPackSplit)) {
+            // v1.9.57：直接严惩母球二次碰球事件（res.cueNextBallId），哪怕轻蹭也重罚 -520，逼出职业级“零二次碰撞”细位
+            if (res.cueNextBallId != null) {
+              redDisturbPenalty += 520;
+            }
+            let movedOtherReds = 0;
+            let knockedRedToBaulk = false;
+            let movedKeyColor = 0;
+            for (const bBefore of (job.state.balls || [])) {
+              if (!bBefore || bBefore.potted || !bBefore.pos || bBefore.kind === 'cue' || bBefore.isCue) continue;
+              if (String(bBefore.id) === String(r.ball.id)) continue;
+              const bAfter = lastBalls.find((x) => x && !x.potted && String(x.id) === String(bBefore.id) && x.pos);
+              if (!bAfter) continue;
+              const shift = V.dist(bBefore.pos, bAfter.pos);
+              if (shift <= 20) continue;
+              if (bBefore.kind === 'red') {
+                movedOtherReds++;
+                if (bBefore.pos.x >= 0 && bAfter.pos.x < 0) knockedRedToBaulk = true;
+              } else if (bBefore.kind === 'black' || bBefore.kind === 'pink') {
+                movedKeyColor++;
+              }
+            }
+            if (movedOtherReds >= 1) redDisturbPenalty += Math.min(840, movedOtherReds * 420);
+            if (knockedRedToBaulk) redDisturbPenalty += 350; // 严禁把上半区红球一杆撞飞到下半区成死球
+            if (movedKeyColor >= 1) redDisturbPenalty += movedKeyColor * 360; // 严禁无故撞偏黑/粉彩球
+          }
+          // v1.9.56：蛇彩端头顺序加分同步进入仿真最终评分（防止开局夹缝打中间球）
+          let lineupOrderBonus = 0;
+          if (job.lineupInfo && job.lineupInfo.isLineup && isRedShot && Array.isArray(job.lineupInfo.orderedRedIds)) {
+            const rank = job.lineupInfo.orderedRedIds.indexOf(String(r.ball.id));
+            if (rank === 0) lineupOrderBonus = 120;
+            else if (rank === 1) lineupOrderBonus = 55;
+          }
+          const offsetPenalty = dirOffsetDeg !== 0 ? (60 + Math.abs(dirOffsetDeg) * 180) : 0;
+          // v1.9.52：围黑球上半区纪律加减分（上半区有单叫红球且能不断杆时，优先留在上半区围黑，不轻易跨区打下半区）
+          let blackZoneAdj = 0;
+          if (job.blackZoneActive && isRedShot && r.ball && r.ball.pos) {
+            const hasCont = posScore > 0;
+            if (r.ball.pos.x >= 450) blackZoneAdj = hasCont ? 220 : 60;
+            else if (r.ball.pos.x >= 0) blackZoneAdj = hasCont ? 150 : 30;
+            else if (r.ball.pos.x < -150) blackZoneAdj = -220;
+          }
+          let totalScore = (r.geoScore * 20) + posScore + colorValueBonus + blackSpotClearBonus + blackZoneAdj + lineupOrderBonus + zeroSideBonus + healthPenalty - tipCost - powerCost - redDisturbPenalty - offsetPenalty;
+
+          // v1.9.54：第二道防摔袋保险 — 仅对即将刷新最优解的候选做 ±0.20° 微扰复核，避免悬崖边摔袋
+          if (!job.bestAttack || totalScore > job.bestAttack.score) {
+            let scratchFragile = false;
+            try {
+              const baseA = Math.atan2(dir.y, dir.x);
+              for (const pDeg of [-0.20, 0.20]) {
+                const pAng = baseA + (pDeg * Math.PI / 180);
+                const pRes = engineSim.run(engineSim.buildPayload(job.state, {
+                  direction: { x: Math.cos(pAng), y: Math.sin(pAng) },
+                  power: item.power,
+                  tip: item.tip,
+                  verticalAngle: Number.isFinite(job.verticalAngle) ? job.verticalAngle : 0,
+                }));
+                if (pRes && pRes.cuePotted) {
+                  scratchFragile = true;
+                  break;
+                }
+              }
+            } catch (_) {}
+            if (scratchFragile) totalScore -= 700;
+          }
+
+          // v1.9.57：记录粗搜阶段每条进袋路线的最佳种子，供第二阶段“走细位”局部加密精搜使用
+          if (!item.isFineRefine && Array.isArray(job.topCoarseSeeds)) {
+            const seedKey = `${r.ball.id}->${r.pocket.label}`;
+            const existingSeed = job.topCoarseSeeds.find((s) => s.key === seedKey);
+            if (!existingSeed) {
+              job.topCoarseSeeds.push({
+                key: seedKey,
+                route: r,
+                power: item.power,
+                tip: { x: Number(item.tip && item.tip.x) || 0, y: Number(item.tip && item.tip.y) || 0 },
+                dirOverride: item.dirOverride || null,
+                dirOffsetDeg,
+                score: totalScore,
+                hadSecondaryHit: Boolean(res.cueNextBallId != null),
+              });
+            } else if (totalScore > existingSeed.score) {
+              existingSeed.power = item.power;
+              existingSeed.tip = { x: Number(item.tip && item.tip.x) || 0, y: Number(item.tip && item.tip.y) || 0 };
+              existingSeed.dirOverride = item.dirOverride || null;
+              existingSeed.dirOffsetDeg = dirOffsetDeg;
+              existingSeed.score = totalScore;
+              existingSeed.hadSecondaryHit = Boolean(res.cueNextBallId != null);
+            }
+          }
+
+          const cueTravelDist = (res && res.cueEnd && job.cue && job.cue.pos)
+            ? V.dist(job.cue.pos, res.cueEnd)
+            : null;
+          const cueNearCushion = Boolean(
+            job.cue && job.cue.pos && job.bounds &&
+            Math.min(
+              Math.max(0, job.bounds.boundX - Math.abs(job.cue.pos.x)),
+              Math.max(0, job.bounds.boundY - Math.abs(job.cue.pos.y)),
+            ) <= 65
+          );
+          const attackCand = {
+            kind: 'attack',
+            ball: r.ball,
+            pocket: r.pocket,
+            dir,
+            dirOffsetDeg,
+            cueDist: r.cueDist ?? null,
+            cutDeg: Number.isFinite(r.cutDeg) ? r.cutDeg : null,
+            pocketDist: Number.isFinite(r.pocketDist) ? r.pocketDist : null,
+            cueTravelDist: Number.isFinite(cueTravelDist) ? cueTravelDist : null,
+            isMiddlePocket: Boolean(r.pocket && r.pocket.label && /中/.test(r.pocket.label)),
+            hasPackSplit: Boolean(job.packBefore && job.packBefore.needPackSplit),
+            cueNearCushion,
+            collinearBypass: Boolean(r.collinearBypass),
+            mode147Active: Boolean(job.mode147Active),
+            is15thBlack: Boolean(job.mode147Active && !isRedShot && String(r.ball.kind) === 'black' && job.activeRedsCount === 0),
+            hasNextPot: Boolean(hasNextPot),
+            power: item.power,
+            tip: item.tip,
+            score: totalScore,
+          };
+
+          // v1.9.59：维护差异化束池 beamPool（按路线 + 180mm 停点网格去重），供 Stage 3 真物理 2-Ply 前瞻使用
+          if (Array.isArray(job.beamPool) && res.cueEnd && Array.isArray(evalBalls) && nextKinds.length > 0) {
+            const beamKey = `${r.ball.id}->${r.pocket.label}@${Math.round(res.cueEnd.x / 180)}_${Math.round(res.cueEnd.y / 180)}`;
+            const prevBeam = job.beamPool.find((b) => b.key === beamKey);
+            if (!prevBeam) {
+              job.beamPool.push({
+                key: beamKey,
+                cand: attackCand,
+                score: totalScore,
+                cueEnd: { x: res.cueEnd.x, y: res.cueEnd.y },
+                evalBalls,
+                nextKinds: nextKinds.slice(),
+                isRedShot,
+                ply2Trials: 0,
+                ply2Passed: 0,
+                ply2BestScore: -Infinity,
+              });
+            } else if (totalScore > prevBeam.score) {
+              prevBeam.cand = attackCand;
+              prevBeam.score = totalScore;
+              prevBeam.cueEnd = { x: res.cueEnd.x, y: res.cueEnd.y };
+              prevBeam.evalBalls = evalBalls;
+              prevBeam.nextKinds = nextKinds.slice();
+              prevBeam.isRedShot = isRedShot;
+            }
+          }
+
+          if (!job.bestAttack || totalScore > job.bestAttack.score) {
+            job.bestAttack = attackCand;
+          }
+        } else if (item.kind === 'safety' || item.kind === 'escape') {
+          if (job.diag) {
+            if (item.kind === 'safety') job.diag.simSafetyTrials++;
+            else job.diag.simEscapeTrials++;
+          }
+          // 贴球远离轻推已算合法击中；其余防守/解球必须首碰合法目标球、绝不摔袋、绝不误进非目标球
+          const isTouchingSafe = Boolean(item.isTouchingPlayAway && !res.hit);
+          if (!isTouchingSafe && (!res.hit || !job.legalBallIds.has(String(res.targetId)))) continue;
+          if (res.cuePotted) continue;
+          const allowRedMulti = job.legalKinds.length === 1 && job.legalKinds[0] === 'red';
+          if (this.hasIllegalPot(job.state.balls, lastBalls, res.potted ? res.targetId : null, job.state.cueBallId, allowRedMulti, res.pottedBallIds)) continue;
+
+          // v1.9.43：若防守/解球意外将合法目标球打进袋，球权仍归己方！必须按己方下一杆衔接视角评分，绝不能按对手视角奖励“自做斯诺克”
+          if (res.potted) {
+            const pottedObj = job.objects.find((b) => String(b.id) === String(res.targetId)) || item.ball;
+            const evalBalls = pottedObj ? this.respotColorInBalls(job.state, lastBalls, pottedObj) : lastBalls;
+            const nextKinds = pottedObj ? this.predictNextTurnKinds(job.state, String(pottedObj.kind), evalBalls) : [];
+            let potScore = 0;
+            let nextAimDir = null;
+            if (nextKinds.length) {
+              const nextEval = this.evaluateTableAttackPotential(res.cueEnd, evalBalls, nextKinds, job.pockets, job.bounds, job.assistProfile);
+              nextAimDir = nextEval.bestAimDir;
+              if (nextEval.hasPot) potScore += 600 + nextEval.bestScore;
+              else if (nextEval.canSeeAny) potScore -= 240;
+              else potScore -= 520; // 进球后给自己做斯诺克，重罚！
+            } else {
+              potScore += 900;
+            }
+            const healthPenalty = this.evaluateCueRestHealth(res.cueEnd, evalBalls, nextAimDir, job.bounds, job.assistProfile);
+            const tipCost = Math.hypot(item.tip.x, item.tip.y) * 28;
+            const powerCost = item.power > 78 ? (item.power - 78) * 1.2 : 0;
+            // v1.9.52：计算被意外打进的目标球原本距最近袋口距离，禁止高难单库勾进 / 远袋翻袋被提拔为主动进攻
+            let pottedMinPkDist = Infinity;
+            if (pottedObj && pottedObj.pos && Array.isArray(job.pockets)) {
+              for (const pk of job.pockets) {
+                const pt = pk && (pk.opening || pk.center);
+                if (!pt) continue;
+                const pd = V.dist(pottedObj.pos, pt);
+                if (pd < pottedMinPkDist) pottedMinPkDist = pd;
+              }
+            }
+            const allowPromoteAttack = (item.kind === 'escape')
+              ? (pottedMinPkDist < 160)   // 解球仅允许勾贴袋死球
+              : (pottedMinPkDist < 500);  // 防守禁止远袋翻袋/勾进提拔为进攻
+
+            const kickInPenalty = allowPromoteAttack ? 0 : (item.kind === 'escape' ? 480 : 320);
+            const totalPotScore = potScore + healthPenalty - tipCost - powerCost - kickInPenalty;
+            const potCand = {
+              kind: item.kind,
+              ball: pottedObj || item.ball,
+              pocket: null,
+              dir,
+              dirOffsetDeg: 0,
+              power: item.power,
+              tip: item.tip,
+              score: totalPotScore,
+            };
+            if (allowPromoteAttack && (nextKinds.length === 0 || potScore > 0)) {
+              if (!job.bestAttack || totalPotScore > job.bestAttack.score) {
+                job.bestAttack = { ...potCand, kind: 'attack' };
+              }
+            } else if (item.kind === 'safety') {
+              if (!job.bestSafety || totalPotScore > job.bestSafety.score) job.bestSafety = potCand;
+            } else {
+              if (!job.bestEscape || totalPotScore > job.bestEscape.score) job.bestEscape = potCand;
+            }
+            continue;
+          }
+
+          // 修正对手视角目标球：交权后只要台面仍有红球，对手上手一律打红球；无红球才打最低分彩球
+          const activeAfter = lastBalls.filter((b) => b && !b.potted && b.kind !== 'cue' && !b.isCue);
+          const oppLegalKinds = activeAfter.some((b) => b.kind === 'red')
+            ? ['red']
+            : SNOOKER_COLOR_ORDER.filter((k) => activeAfter.some((b) => b.kind === k)).slice(0, 1);
+
+          const oppEval = this.evaluateTableAttackPotential(res.cueEnd, lastBalls, oppLegalKinds, job.pockets, job.bounds);
+          const defendingReds = oppLegalKinds.length === 1 && oppLegalKinds[0] === 'red';
+          let defScore = 0;
+          if (!oppEval.canSeeAny) defScore += defendingReds ? 420 : 380; // 第一优先：藏在彩球/障碍球后，令对手看不到红球！
+          else if (!oppEval.hasPot) defScore += 190; // 对手无直进机会
+          else defScore -= (oppEval.bestScore * 2.5); // 漏球重罚！
+
+          // 开球局（Break-off）专项评分：绝不漏球 + 母球回开球区底库 + 保持红球堆紧凑不炸散
+          if (item.isBreakOff) {
+            if (!oppEval.canSeeAny) defScore += 460;
+            else if (!oppEval.hasPot) defScore += 320;
+            else defScore -= Math.max(280, oppEval.bestScore * 3.2);
+
+            if (res.cueEnd) {
+              if (res.cueEnd.x < -1300) defScore += 410;
+              else if (res.cueEnd.x < -1050) defScore += 320;
+              else if (res.cueEnd.x < -600) defScore += 140;
+              else if (res.cueEnd.x > 0) defScore -= 400;
+            }
+
+            let scatteredReds = 0;
+            for (const rb of activeAfter) {
+              if (rb.kind !== 'red' || !rb.pos) continue;
+              if (rb.pos.x < 860 || rb.pos.x > 1210 || Math.abs(rb.pos.y) > 180) scatteredReds++;
+            }
+            defScore -= (scatteredReds * 45);
+          }
+
+          // 防红球时：母球回到开球区底库安全侧（彩球后方）加分，避免把红球撞到袋口危险区
+          if (defendingReds) {
+            if (res.cueEnd && res.cueEnd.x < -400) defScore += 90;
+            for (const rb of activeAfter) {
+              if (rb.kind !== 'red' || !rb.pos) continue;
+              let minRedPk = Infinity;
+              for (const pk of job.pockets) {
+                const pt = pk.opening || pk.center;
+                if (!pt) continue;
+                const pd = V.dist(rb.pos, pt);
+                if (pd < minRedPk) minRedPk = pd;
+              }
+              if (minRedPk < 190) {
+                defScore -= 260;
+                break;
+              }
+            }
+          }
+
+          // 第二优先（无做斯诺克条件时）：把目标球击打至贴库且远离袋口，增加对手上手难度
+          const hitTargetAfter = (res.targetId != null)
+            ? lastBalls.find((b) => b && !b.potted && String(b.id) === String(res.targetId))
+            : null;
+          if (hitTargetAfter && hitTargetAfter.pos) {
+            let minPkDist = Infinity;
+            for (const pk of job.pockets) {
+              const pt = pk.opening || pk.center;
+              if (!pt) continue;
+              const pd = V.dist(hitTargetAfter.pos, pt);
+              if (pd < minPkDist) minPkDist = pd;
+            }
+            const tGapX = Math.max(0, job.bounds.boundX - Math.abs(hitTargetAfter.pos.x));
+            const tGapY = Math.max(0, job.bounds.boundY - Math.abs(hitTargetAfter.pos.y));
+            const targetRailGap = Math.min(tGapX, tGapY);
+
+            if (minPkDist < 200) {
+              // 严禁把目标球停在袋口危险区送大礼
+              defScore -= 350;
+            } else if (targetRailGap <= 35 && minPkDist > 220) {
+              // 目标球成功打至贴库且远离袋口
+              defScore += 220;
+            } else if (targetRailGap <= 80 && minPkDist > 220) {
+              // 半贴库安全区
+              defScore += 110;
+            }
+            // 母球与目标球拉远距离，增加对手长台进攻难度
+            if (res.cueEnd && V.dist(res.cueEnd, hitTargetAfter.pos) > 1200) defScore += 60;
+          }
+
+          // v1.9.58 模块五：防守严防 Double-Kiss（母球意外二次撞击弹回中台）+ D 区底库堡垒加分
+          if (res.cueNextBallId != null && oppEval.canSeeAny) {
+            defScore -= 260;
+          }
+          if (res.cueEnd && !oppEval.hasPot) {
+            if (res.cueEnd.x < -1300) defScore += 180;      // 母球深藏底库彩球后方（塞尔比式底库堡垒）
+            else if (res.cueEnd.x < -1050) defScore += 120; // 母球回 D 区开球线后方
+          }
+          // 母球贴底库/顶库增加对手难度
+          if (res.cueEnd && Math.abs(res.cueEnd.x) > job.bounds.boundX - 180) defScore += 55;
+
+          const cand = {
+            kind: item.kind,
+            ball: item.ball,
+            pocket: null,
+            dir,
+            power: item.power,
+            tip: item.tip,
+            score: defScore,
+          };
+          if (item.kind === 'safety') {
+            if (!job.bestSafety || defScore > job.bestSafety.score) job.bestSafety = cand;
+          } else {
+            if (!job.bestEscape || defScore > job.bestEscape.score) job.bestEscape = cand;
+          }
+        }
+      }
+
+      this.statusText = `🤖 人机思考中 (${Math.min(job.idx, job.queue.length)}/${job.queue.length})...`;
+      if (job.idx < job.queue.length) return;
+
+      // v1.9.57：第二阶段“走细位”局部精搜 — 围绕粗搜 Top 2~3 条最优路线加密 2% 力度步长与精细高低杆/微塞，抠出零二次碰撞停点
+      if (job.bestAttack && !job.fineRefineAppended && Array.isArray(job.topCoarseSeeds) && job.topCoarseSeeds.length) {
+        job.fineRefineAppended = true;
+        const maxSeeds = (job.mode147Active || (job.lineupInfo && job.lineupInfo.isLineup)) ? 3 : 2;
+        const seeds = job.topCoarseSeeds
+          .slice()
+          .sort((a, b) => b.score - a.score)
+          .slice(0, maxSeeds);
+        let addedFine = 0;
+        const maxFineTrials = 48;
+        for (const seed of seeds) {
+          const baseP = Number(seed.power) || 40;
+          const baseX = Number(seed.tip && seed.tip.x) || 0;
+          const baseY = Number(seed.tip && seed.tip.y) || 0;
+          const finePowers = [...new Set(
+            [-6, -4, -2, 0, 2, 4, 6].map((dp) => clamp(Math.round(baseP + dp), 22, 100))
+          )];
+          const fineVerts = [...new Set(
+            [-0.08, 0, 0.08].map((dy) => Number(clamp(baseY + dy, -0.44, 0.44).toFixed(2)))
+          )];
+          for (const pwr of finePowers) {
+            for (const ty of fineVerts) {
+              if (addedFine >= maxFineTrials) break;
+              const tx = Math.abs(baseX) < 0.05 ? 0 : Number(clamp(baseX, -0.26, 0.26).toFixed(2));
+              if (pwr === baseP && Math.abs(tx - baseX) < 0.01 && Math.abs(ty - baseY) < 0.01) continue;
+              if (Math.hypot(tx, ty) > 0.48) continue;
+              job.queue.push({
+                kind: 'attack',
+                route: seed.route,
+                power: pwr,
+                tip: { x: tx, y: ty },
+                dirOverride: seed.dirOverride,
+                dirOffsetDeg: seed.dirOffsetDeg || 0,
+                isFineRefine: true,
+              });
+              addedFine++;
+            }
+            if (addedFine >= maxFineTrials) break;
+          }
+          // 若种子仍存在二次碰球或衔接分偏低，追加微量侧塞(±0.10)尝试绕开障碍球
+          if ((seed.hadSecondaryHit || seed.score < 700) && addedFine < maxFineTrials) {
+            const sidePowers = [...new Set([-2, 0, 2].map((dp) => clamp(Math.round(baseP + dp), 22, 100)))];
+            const safeY = Number(clamp(baseY, -0.38, 0.38).toFixed(2));
+            for (const pwr of sidePowers) {
+              for (const tx of [-0.10, 0.10]) {
+                if (addedFine >= maxFineTrials) break;
+                if (Math.hypot(tx, safeY) > 0.48) continue;
+                job.queue.push({
+                  kind: 'attack',
+                  route: seed.route,
+                  power: pwr,
+                  tip: { x: tx, y: safeY },
+                  dirOverride: seed.dirOverride,
+                  dirOffsetDeg: seed.dirOffsetDeg || 0,
+                  isFineRefine: true,
+                });
+                addedFine++;
+              }
+            }
+          }
+          if (addedFine >= maxFineTrials) break;
+        }
+        if (addedFine > 0) return;
+      }
+
+      // v1.9.59 Stage 3：真物理 2-Ply 两步前瞻束搜索 — 对 Top 4~5 差异化候选在真实模拟台面 S1 上试跑下一杆
+      if (job.bestAttack && !job.ply2Appended && Array.isArray(job.beamPool) && job.beamPool.length >= 1) {
+        job.ply2Appended = true;
+        const maxBeams = (job.mode147Active || (job.lineupInfo && job.lineupInfo.isLineup)) ? 5 : 4;
+        const topBeams = job.beamPool
+          .slice()
+          .sort((a, b) => b.score - a.score)
+          .slice(0, maxBeams);
+        job.ply2Beams = topBeams;
+        const maxPly2Total = 48;
+        let addedPly2 = 0;
+
+        for (let bi = 0; bi < topBeams.length; bi++) {
+          if (addedPly2 >= maxPly2Total) break;
+          const beam = topBeams[bi];
+          const cueIdStr = String(job.state.cueBallId || 'cue');
+          let hasCueInBalls = false;
+          const simBalls1 = beam.evalBalls.map((b) => {
+            if (b && (String(b.id) === cueIdStr || b.kind === 'cue' || b.isCue)) {
+              hasCueInBalls = true;
+              return { ...b, pos: { x: beam.cueEnd.x, y: beam.cueEnd.y }, potted: false };
+            }
+            return b && b.pos ? { ...b, pos: { x: b.pos.x, y: b.pos.y } } : b;
+          });
+          if (!hasCueInBalls) {
+            simBalls1.unshift({
+              id: job.state.cueBallId || 'cue',
+              kind: 'cue',
+              pos: { x: beam.cueEnd.x, y: beam.cueEnd.y },
+              radius: BALL_RADIUS_MM,
+              potted: false,
+            });
+          }
+
+          const activeObj1 = simBalls1.filter((b) => b && !b.potted && b.kind !== 'cue' && !b.isCue);
+          const redsLeft1 = activeObj1.filter((b) => b.kind === 'red').length;
+          let nextPhase = 'clearance';
+          if (beam.nextKinds.length === 1 && beam.nextKinds[0] === 'red') nextPhase = 'reds';
+          else if (beam.isRedShot) nextPhase = 'colorChoice';
+          else if (activeObj1.length <= 1 && beam.nextKinds.includes('black')) nextPhase = 'finalBlack';
+
+          const simState1 = {
+            cueBallId: job.state.cueBallId || 'cue',
+            table: job.state.table,
+            balls: simBalls1,
+            ruleState: { phase: nextPhase },
+          };
+
+          const ply2Routes = this.buildPly2Routes(
+            beam.cueEnd, simBalls1, beam.nextKinds, job.pockets, job.bounds, job.assistProfile, job.mode147Active
+          );
+          for (const r2 of ply2Routes) {
+            if (addedPly2 >= maxPly2Total) break;
+            const pSoft = clamp(r2.minPwr + 2, 22, 100);
+            const pStd = clamp(r2.minPwr + 10, 24, 100);
+            const combos = [
+              { power: pSoft, tip: { x: 0, y: 0 } },
+              { power: pStd, tip: { x: 0, y: 0 } },
+              { power: pStd, tip: { x: 0, y: 0.30 } },
+              { power: pStd, tip: { x: 0, y: -0.30 } },
+            ];
+            // 第15颗黑球转黄球时，额外给 Ply-2 补两组大力度跨台走位
+            if (nextPhase === 'colorChoice' && redsLeft1 === 0 && r2.ball && r2.ball.kind === 'black') {
+              combos.push({ power: 72, tip: { x: 0, y: -0.30 } });
+              combos.push({ power: 84, tip: { x: 0, y: 0.30 } });
+            }
+            for (const c of combos) {
+              if (addedPly2 >= maxPly2Total) break;
+              job.queue.push({
+                kind: 'ply2',
+                beamIdx: bi,
+                simState1,
+                route2: r2,
+                power: c.power,
+                tip: c.tip,
+              });
+              addedPly2++;
+            }
+          }
+        }
+        if (addedPly2 > 0) return;
+      }
+
+      // v1.9.59：汇总 Stage 3 2-Ply 前瞻结果，用“Ply-1 综合分 + 0.55 × Ply-2 真物理后续分”重新拍板最优进攻
+      if (job.ply2Appended && !job.ply2Resolved && Array.isArray(job.ply2Beams) && job.ply2Beams.length) {
+        job.ply2Resolved = true;
+        const origBest = job.bestAttack;
+        const origKey = origBest
+          ? `${origBest.ball && origBest.ball.id}->${origBest.pocket && origBest.pocket.label}@${origBest.power}`
+          : '';
+        let bestCombinedBeam = null;
+        let bestCombinedScore = -Infinity;
+        let totalPly2Trials = 0;
+        let bestPly2Only = -Infinity;
+        for (const beam of job.ply2Beams) {
+          totalPly2Trials += beam.ply2Trials;
+          let ply2Adj = 0;
+          if (beam.ply2Trials > 0) {
+            if (beam.ply2Passed > 0 && Number.isFinite(beam.ply2BestScore)) {
+              ply2Adj = beam.ply2BestScore * 0.55;
+              if (beam.ply2BestScore > bestPly2Only) bestPly2Only = beam.ply2BestScore;
+            } else {
+              ply2Adj = -500; // 几何看似叫到位，但 Ply-2 真物理全军覆没（碰球/摔袋/不进），重罚避坑
+            }
+          }
+          const combined = beam.score + ply2Adj;
+          beam.combinedScore = combined;
+          if (combined > bestCombinedScore) {
+            bestCombinedScore = combined;
+            bestCombinedBeam = beam;
+          }
+        }
+        let switchedWinner = false;
+        if (bestCombinedBeam && bestCombinedBeam.cand) {
+          const newCand = {
+            ...bestCombinedBeam.cand,
+            score: bestCombinedScore,
+            ply1Score: bestCombinedBeam.score,
+            ply2BestScore: Number.isFinite(bestCombinedBeam.ply2BestScore) ? Math.round(bestCombinedBeam.ply2BestScore) : null,
+            ply2Passed: bestCombinedBeam.ply2Passed,
+          };
+          const newKey = `${newCand.ball && newCand.ball.id}->${newCand.pocket && newCand.pocket.label}@${newCand.power}`;
+          switchedWinner = Boolean(origKey && newKey && origKey !== newKey);
+          job.bestAttack = newCand;
+        }
+        job.ply2Summary = {
+          beamCount: job.ply2Beams.length,
+          totalTrials: totalPly2Trials,
+          bestPly2Score: Number.isFinite(bestPly2Only) ? Math.round(bestPly2Only) : null,
+          switchedWinner,
+        };
+      }
+
+      // v1.9.42：仅当所有 0° 正袋心进攻路线均未通过仿真时，才对失败路线按需追加极小幅 ±0.15°/±0.3° CIT 微偏兜底
+      if (!job.bestAttack && !job.microRetryAppended && Array.isArray(job.topAttack) && job.topAttack.length) {
+        job.microRetryAppended = true;
+        let addedMicro = 0;
+        for (const r of job.topAttack) {
+          if (r.collinearBypass) continue;
+          const rKey = `${r.ball.id}->${r.pocket.label}`;
+          if (job.routeZeroPassed && job.routeZeroPassed.has(rKey)) continue;
+          const p1 = clamp(r.minPwr + 2, 22, 100);
+          const baseAng = Math.atan2(r.cueDir.y, r.cueDir.x);
+          for (const deg of [-0.15, 0.15, -0.3, 0.3]) {
+            const ang = baseAng + (deg * Math.PI / 180);
+            job.queue.push({
+              kind: 'attack',
+              route: r,
+              power: p1,
+              tip: { x: 0, y: 0 },
+              dirOverride: { x: Math.cos(ang), y: Math.sin(ang) },
+              dirOffsetDeg: deg,
+            });
+            addedMicro++;
+          }
+        }
+        if (addedMicro > 0) return;
+      }
+
+      // v1.9.54：147 模式下若黑球常规队列未出解，在降级其他彩球之前先对黑球追加更密力度与偏塞扩展重试
+      if (!job.bestAttack && job.mode147Active && job.isColorChoiceTurn && !job.blackExtraRetryAppended &&
+          Array.isArray(job.topAttack) && job.topAttack.some((r) => r.ball && r.ball.kind === 'black')) {
+        job.blackExtraRetryAppended = true;
+        const denseTips = [
+          { x: 0, y: 0 }, { x: 0, y: 0.22 }, { x: 0, y: -0.22 },
+          { x: 0.18, y: 0.18 }, { x: -0.18, y: 0.18 }, { x: 0.18, y: -0.18 }, { x: -0.18, y: -0.18 },
+        ];
+        let added = 0;
+        for (const r of job.topAttack) {
+          if (!r.ball || r.ball.kind !== 'black') continue;
+          const extraPowers = [...new Set([
+            clamp(r.minPwr + 4, 22, 100),
+            clamp(r.minPwr + 14, 26, 100),
+            clamp(r.minPwr + 24, 34, 92),
+          ])];
+          for (const pwr of extraPowers) {
+            for (const tip of denseTips) {
+              job.queue.push({ kind: 'attack', route: r, power: pwr, tip, dirOverride: null, dirOffsetDeg: 0 });
+              added++;
+            }
+          }
+        }
+        if (added > 0) return;
+      }
+
+      // v1.9.53：147 模式下若黑球所有候选均未通过仿真，优雅降级放开其他彩球保清台
+      if (!job.bestAttack && !job.fallbackColorsAppended &&
+          Array.isArray(job.fallbackColorRoutes) && job.fallbackColorRoutes.length) {
+        job.fallbackColorsAppended = true;
+        const fbTips = [{ x: 0, y: 0 }, { x: 0, y: 0.34 }, { x: 0, y: -0.34 }];
+        for (const r of job.fallbackColorRoutes) {
+          const p1 = clamp(r.minPwr + 2, 22, 100);
+          const p2 = clamp(r.minPwr + 14, 26, 100);
+          for (const pwr of [...new Set([p1, p2])]) {
+            for (const tip of fbTips) {
+              job.queue.push({ kind: 'attack', route: r, power: pwr, tip, dirOverride: null, dirOffsetDeg: 0 });
+            }
+          }
+        }
+        showToast('🏆 黑球通道受阻，已自动降级其他彩球保清台', 1800);
+        return;
+      }
+
+      // v1.9.58 模块四：若无进攻解，或常规对局中最佳进攻仅为无衔接低分孤球（Risk-Reward Gate），动态追加职业级防守队列参与权衡
+      const needRiskRewardSafety = Boolean(
+        !job.mode147Active &&
+        job.bestAttack &&
+        !job.bestAttack.hasNextPot &&
+        job.bestAttack.score < 260
+      );
+      if ((!job.bestAttack || needRiskRewardSafety) && !job.safetyAppended &&
+          job.canDirectHitAny && Array.isArray(job.directLegalTargets) && job.directLegalTargets.length) {
+        job.safetyAppended = true;
+        const proSafeties = this.buildProSafetyItems(job.cue, job.objects, job.legalBalls, job.directLegalTargets, job.state.cueBallId);
+        for (const sf of proSafeties) job.queue.push(sf);
+        if (proSafeties.length > 0) return;
+      }
+
+      // v1.9.58 模块四：职业级攻防权衡 — 非 147 模式下，无衔接低分孤球遇到高质量斯诺克/底库防守时果断弃攻转防
+      let chosen = job.bestAttack || job.bestSafety || job.bestEscape;
+      if (!job.mode147Active && job.bestAttack && job.bestSafety &&
+          !job.bestAttack.hasNextPot && job.bestAttack.score < 260 &&
+          job.bestSafety.score >= 320) {
+        chosen = job.bestSafety;
+      }
+      if (job.diag) {
+        const summarize = (d) => d ? {
+          kind: d.kind,
+          ballId: d.ball ? d.ball.id : null,
+          ballKind: d.ball ? d.ball.kind : null,
+          pocket: d.pocket ? d.pocket.label : null,
+          power: d.power,
+          tip: d.tip,
+          dirOffsetDeg: Number.isFinite(d.dirOffsetDeg) ? d.dirOffsetDeg : 0,
+          cueDist: d.cueDist ?? null,
+          greenLineBypass: Boolean(d.collinearBypass),
+          score: Math.round(d.score * 10) / 10,
+        } : null;
+        ShotRecorder.recordAiThinking({
+          ...job.diag,
+          mode147: Boolean(job.mode147Active),
+          ply2BeamCount: job.ply2Summary ? job.ply2Summary.beamCount : 0,
+          ply2Trials: job.ply2Summary ? job.ply2Summary.totalTrials : 0,
+          ply2BestScore: job.ply2Summary ? job.ply2Summary.bestPly2Score : null,
+          ply2SwitchedWinner: job.ply2Summary ? job.ply2Summary.switchedWinner : false,
+          elapsedMs: Math.round(performance.now() - job.startedAt),
+          bestAttack: summarize(job.bestAttack),
+          bestSafety: summarize(job.bestSafety),
+          bestEscape: summarize(job.bestEscape),
+          chosen: summarize(chosen) || { kind: 'fallback' },
+        });
+      }
+      const jobState = job.state;
+      this._thinkJob = null;
+
+      if (chosen) {
+        this.executeDecision(chosen, jobState);
+        return;
+      }
+
+      // 极端死局兜底：严格从当前合法目标球集合中选择最近一颗合法球轻推解围（绝不再调用旧规则错碰非法球）
+      const fallbackLegal = job.objects
+        .filter((b) => job.legalBallIds.has(String(b.id)))
+        .sort((a, b) => V.dist(job.cue.pos, a.pos) - V.dist(job.cue.pos, b.pos))[0] || null;
+      if (fallbackLegal) {
+        const fbDir = V.norm(V.sub(fallbackLegal.pos, job.cue.pos));
+        this.executeDecision({
+          kind: 'safety',
+          ball: fallbackLegal,
+          pocket: null,
+          dir: fbDir,
+          power: 32,
+          tip: { x: 0, y: 0 },
+          score: -999,
+        }, jobState);
+        return;
+      }
+      this.phase = 'wait_turn';
+    },
+
+    // 局内拟人手势风格与连进节奏连续性档案（同一局保持一致手感）
+    getHumanSessionProfile() {
+      if (!this._humanSession) {
+        this._humanSession = {
+          paceBias: 0.93 + Math.random() * 0.14,          // 个人基础节奏系数 [0.93, 1.07]
+          fineSideBias: Math.random() < 0.5 ? 1 : -1,     // 精瞄习惯逼近侧
+          practicePullBias: -0.10 + Math.random() * 0.20, // 试拉杆个人倾向
+          breakStreak: 0,                                 // 当前连续进攻杆数
+        };
+      }
+      return this._humanSession;
+    },
+
+    // 非对称真人手势缓动（端点严格 0->1，模拟手指/鼠标加速起手与收尾减速）
+    evalHumanEase(u, kind = 'hand') {
+      const t = clamp(u, 0, 1);
+      if (kind === 'fine') {
+        return 1 - Math.pow(1 - t, 2.7);
+      }
+      if (kind === 'pull') {
+        return t < 0.42
+          ? 2.35 * t * t
+          : 1 - Math.pow(1 - t, 2.25) * 1.15;
+      }
+      const s = t * t * (3 - 2 * t);
+      return clamp(s * 0.62 + (1 - Math.pow(1 - t, 2.35)) * 0.38, 0, 1);
+    },
+
+    // 双维度难度模型：独立评估进球难度 (potting) 与母球走位难度 (positioning)
+    computeShotDifficultyProfile(decision, liveState, safeTip, safePower) {
+      let potting = 0.12;
+      let positioning = 0.12;
+      if (!decision) {
+        return {
+          potting: 0.35, positioning: 0.30, combined: 0.33,
+          cueDist: null, pocketDist: null, cutDeg: null, cueTravelDist: null,
+          tipMag: 0, sideSpin: false, cueNearCushion: false, isMiddlePocket: false, hasPackSplit: false,
+        };
+      }
+
+      let cueDist = Number(decision.cueDist);
+      let pocketDist = Number(decision.pocketDist);
+      let cutDeg = Number(decision.cutDeg);
+      const cueTravelDist = Number(decision.cueTravelDist);
+      let cueNearCushion = Boolean(decision.cueNearCushion);
+      const isMiddlePocket = Boolean(decision.isMiddlePocket || (decision.pocket && decision.pocket.label && /中/.test(decision.pocket.label)));
+      const hasPackSplit = Boolean(decision.hasPackSplit);
+
+      let activeBallCount = 0;
+      if (liveState) {
+        const objs = activeObjectBalls(liveState);
+        activeBallCount = objs.length;
+        const cue = getCueBall(liveState);
+        const ballPos = decision.ball && decision.ball.pos;
+        const pkPos = decision.pocket && (decision.pocket.opening || decision.pocket.center || decision.pocket.pos);
+        if (!Number.isFinite(cueDist) && cue && cue.pos && ballPos) {
+          cueDist = V.dist(cue.pos, ballPos);
+        }
+        if (!Number.isFinite(pocketDist) && ballPos && pkPos) {
+          pocketDist = V.dist(ballPos, pkPos);
+        }
+        if (!Number.isFinite(cutDeg) && cue && cue.pos && ballPos && pkPos) {
+          const v1 = V.norm(V.sub(ballPos, cue.pos));
+          const v2 = V.norm(V.sub(pkPos, ballPos));
+          const dot = clamp(v1.x * v2.x + v1.y * v2.y, -1, 1);
+          cutDeg = Math.acos(dot) * 180 / Math.PI;
+        }
+        if (!cueNearCushion && cue && cue.pos && liveState.table) {
+          const bx = Number(liveState.table.boundX) || 1784;
+          const by = Number(liveState.table.boundY) || 889;
+          const gap = Math.min(Math.max(0, bx - Math.abs(cue.pos.x)), Math.max(0, by - Math.abs(cue.pos.y)));
+          cueNearCushion = gap <= 65;
+        }
+      }
+
+      // 1) 进球/线路执行难度 (potting)
+      if (decision.kind === 'escape') {
+        potting += 0.52;
+      } else if (decision.kind === 'safety') {
+        potting += decision.isBreakOff ? 0.22 : 0.36;
+      } else {
+        if (Number.isFinite(cueDist) && Number.isFinite(pocketDist) && cueDist < 420 && pocketDist < 300) {
+          potting -= 0.10; // 袋口近球果断
+        }
+        if (Number.isFinite(cutDeg)) {
+          if (cutDeg > 8) potting += clamp((cutDeg - 8) / 46, 0, 1) * 0.32;
+          if (cutDeg > 52) potting += clamp((cutDeg - 52) / 25, 0, 1) * 0.12;
+        }
+        if (Number.isFinite(pocketDist) && pocketDist > 700) {
+          potting += clamp((pocketDist - 700) / 1400, 0, 1) * 0.14;
+        }
+        if (isMiddlePocket && Number.isFinite(cutDeg) && cutDeg > 20) {
+          potting += 0.10; // 中袋有角度时更挑准度
+        }
+      }
+      if (Number.isFinite(cueDist) && cueDist > 520) {
+        potting += clamp((cueDist - 520) / 1550, 0, 1) * 0.26;
+      }
+      if (cueNearCushion) potting += 0.12;
+
+      // 2) 母球走位与控力难度 (positioning)
+      const tipX = safeTip ? (Number(safeTip.x) || 0) : 0;
+      const tipY = safeTip ? (Number(safeTip.y) || 0) : 0;
+      const tipMag = Math.hypot(tipX, tipY);
+      const sideSpin = Math.abs(tipX) > 0.12;
+
+      if (decision.kind === 'safety') {
+        positioning += decision.isBreakOff ? 0.26 : 0.42; // 防守极度依赖力度与落点
+      } else if (decision.kind === 'escape') {
+        positioning += 0.32;
+      }
+      if (Number.isFinite(cueTravelDist) && cueTravelDist > 380) {
+        positioning += clamp((cueTravelDist - 380) / 1600, 0, 1) * 0.32;
+      }
+      if (tipMag > 0.04) {
+        positioning += clamp(tipMag / 0.5, 0, 1) * 0.24;
+        if (sideSpin) positioning += 0.12;
+      }
+      if (Number.isFinite(safePower)) {
+        if (safePower < 28) positioning += 0.16;
+        else if (safePower > 74) positioning += 0.18;
+      }
+      if (hasPackSplit) positioning += 0.16;
+      if (activeBallCount >= 14) positioning += 0.08;
+
+      potting = clamp(potting, 0.05, 1.0);
+      positioning = clamp(positioning, 0.05, 1.0);
+      const combined = clamp(potting * 0.56 + positioning * 0.44, 0.05, 1.0);
+
+      return {
+        potting,
+        positioning,
+        combined,
+        cueDist: Number.isFinite(cueDist) ? Math.round(cueDist) : null,
+        pocketDist: Number.isFinite(pocketDist) ? Math.round(pocketDist) : null,
+        cutDeg: Number.isFinite(cutDeg) ? Math.round(cutDeg * 10) / 10 : null,
+        cueTravelDist: Number.isFinite(cueTravelDist) ? Math.round(cueTravelDist) : null,
+        tipMag: Math.round(tipMag * 1000) / 1000,
+        sideSpin,
+        cueNearCushion,
+        isMiddlePocket,
+        hasPackSplit,
+      };
+    },
+
+    // 兼容旧接口
+    computeShotDifficulty(decision, liveState, safeTip, safePower) {
+      return this.computeShotDifficultyProfile(decision, liveState, safeTip, safePower).combined;
+    },
+
+    // 根据决策与双维度难度自动归类真实击球情境
+    classifyShotScenario(decision, diffProfile) {
+      if (!decision) return 'standard_pot';
+      if (decision.kind === 'escape') return 'escape_snooker';
+      if (decision.kind === 'safety') return 'safety_tactical';
+      if (diffProfile.potting < 0.24 && diffProfile.positioning < 0.30 && diffProfile.tipMag < 0.08) {
+        return 'tap_in';
+      }
+      if (diffProfile.sideSpin || diffProfile.tipMag >= 0.26) {
+        return 'spin_control';
+      }
+      if (diffProfile.potting >= 0.46 || diffProfile.combined >= 0.52) {
+        return 'precision_pot';
+      }
+      return 'standard_pot';
+    },
+
+    // 探测对战房出杆倒计时（若存在则用于防止慢思考超时）
+    detectTurnRemainingMs(liveState) {
+      if (!liveState || typeof liveState !== 'object') return null;
+      const candidates = [
+        liveState.turnRemainingMs,
+        liveState.shotClockRemainingMs,
+        liveState.remainingTurnMs,
+        liveState.ruleState && liveState.ruleState.turnRemainingMs,
+        liveState.ruleState && liveState.ruleState.shotClockRemainingMs,
+        liveState.timer && liveState.timer.remainingMs,
+        liveState.turnTimer && liveState.turnTimer.remainingMs,
+      ];
+      for (const v of candidates) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 1000 && n < 180000) return n;
+      }
+      const secCandidates = [
+        liveState.turnRemainingSec,
+        liveState.shotClock,
+        liveState.remainingSeconds,
+        liveState.ruleState && liveState.ruleState.shotClock,
+        liveState.timer && liveState.timer.remainingSeconds,
+      ];
+      for (const v of secCandidates) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 1 && n < 180) return n * 1000;
+      }
+      return null;
+    },
+
+    // v1.9.51 情境驱动拟人动作编排器（绿线敏感区自然减速 + 步骤裁剪式时间预算，废除暴力等比缩放）
+    buildHumanRoutineTimeline(opts) {
+      const {
+        startAngle,
+        nextAngle,
+        startTip,
+        safeTip,
+        safePower,
+        diffProfile,
+        scenario,
+        sessionProfile,
+        humanMode,
+        remainingTurnMs,
+      } = opts;
+
+      const dp = diffProfile || { potting: 0.35, positioning: 0.30, combined: 0.33, tipMag: 0, sideSpin: false };
+      const scen = scenario || 'standard_pot';
+      const sess = sessionProfile || { paceBias: 1.0, fineSideBias: 1, practicePullBias: 0, breakStreak: 0 };
+      const rand = (a, b) => a + Math.random() * (b - a);
+      const DEG = Math.PI / 180;
+
+      // 连进手热效应：连进 >= 3 杆时，标准/简单进攻的读局和犹豫自然微幅加快（最多 -12%）
+      const isAttackFlow = (scen === 'tap_in' || scen === 'standard_pot' || scen === 'spin_control');
+      const streakFactor = (isAttackFlow && sess.breakStreak >= 3)
+        ? Math.max(0.88, 1 - (sess.breakStreak - 2) * 0.03)
+        : 1.0;
+      const pace = clamp((sess.paceBias || 1.0) * streakFactor, 0.84, 1.10);
+
+      const rawDelta = Math.atan2(Math.sin(nextAngle - startAngle), Math.cos(nextAngle - startAngle));
+      const targetAngle = startAngle + rawDelta;
+      const absDeltaDeg = Math.abs(rawDelta) * 180 / Math.PI;
+      const moveSign = rawDelta >= 0 ? 1 : -1;
+
+      const steps = [];
+      let curAngle = startAngle;
+      let curTip = { x: startTip.x, y: startTip.y };
+
+      const addPause = (durMs, stageLabel, tag = 'pause') => {
+        steps.push({ type: 'pause', durMs: Math.max(100, Math.round(durMs * pace)), stageLabel, tag });
+      };
+      const addAim = (toAngle, durMs, stageLabel, extra = {}) => {
+        steps.push({
+          type: 'aim',
+          fromAngle: curAngle,
+          toAngle,
+          durMs: Math.max(150, Math.round(durMs * pace)),
+          stageLabel,
+          easeKind: extra.easeKind || 'hand',
+          jitterRad: extra.jitterRad || 0,
+          jitterFreq: extra.jitterFreq || rand(1.8, 3.0),
+          exactAtEnd: Boolean(extra.exactAtEnd),
+          tag: extra.tag || 'core_aim',
+        });
+        curAngle = toAngle;
+      };
+      const addTip = (toTip, durMs, stageLabel, extra = {}) => {
+        steps.push({
+          type: 'tip',
+          fromTip: { x: curTip.x, y: curTip.y },
+          toTip: { x: toTip.x, y: toTip.y },
+          durMs: Math.max(150, Math.round(durMs * pace)),
+          stageLabel,
+          easeKind: 'hand',
+          arcOffset: extra.arcOffset || 0,
+          tag: extra.tag || 'core_tip',
+        });
+        curTip = { x: toTip.x, y: toTip.y };
+      };
+      const addPower = (fromPower, toPower, durMs, stageLabel, tag = 'core_power') => {
+        steps.push({
+          type: 'power',
+          fromPower,
+          toPower,
+          durMs: Math.max(160, Math.round(durMs * pace)),
+          stageLabel,
+          easeKind: 'pull',
+          tag,
+        });
+      };
+
+      // ==================== 1. 情境化读局观察 ====================
+      const readRanges = {
+        tap_in: [900, 1450],
+        standard_pot: [1650, 2550],
+        spin_control: [1950, 2950],
+        precision_pot: [2350, 3550],
+        safety_tactical: [2450, 3750],
+        escape_snooker: [2850, 4200],
+      };
+      const [rLo, rHi] = readRanges[scen] || readRanges.standard_pot;
+      const readMs = rand(rLo, rHi) + dp.combined * rand(400, 900);
+
+      const needGlance = (scen === 'escape_snooker')
+        || ((scen === 'safety_tactical' || scen === 'precision_pot') && Math.random() < 0.45);
+      if (needGlance) {
+        addPause(readMs * 0.52, '观察台面', 'pause_read');
+        const glanceDelta = absDeltaDeg > 16
+          ? rawDelta * rand(0.20, 0.34)
+          : sess.fineSideBias * rand(4.5, 9.5) * DEG;
+        addAim(curAngle + glanceDelta, rand(360, 580), '查看线路', { jitterRad: 0.12 * DEG, tag: 'glance' });
+        addPause(readMs * 0.48, '评估线路', 'glance');
+      } else {
+        addPause(readMs, '观察台面', 'pause_read');
+      }
+
+      // ==================== 2. 情境化瞄准（进入绿线敏感区自然减速） ====================
+      const remAfterRead = targetAngle - curAngle;
+      const remDeg = Math.abs(remAfterRead) * 180 / Math.PI;
+      const remSign = remAfterRead >= 0 ? 1 : -1;
+
+      if (scen === 'tap_in') {
+        // 袋口/近台简单球：单段或两段干脆对准，不做多余过冲和来回犹豫
+        if (remDeg > 35) {
+          const midA = curAngle + remAfterRead * rand(0.62, 0.78);
+          addAim(midA, clamp(340 + remDeg * 4.5, 360, 820), '转向目标球', { easeKind: 'hand' });
+          addPause(rand(220, 380), '对准袋口', 'pause_mid');
+        }
+        addAim(targetAngle, clamp(280 + Math.abs(targetAngle - curAngle) * 180 / Math.PI * 5.2, 300, 740), '锁定方向', {
+          easeKind: 'fine',
+          exactAtEnd: true,
+        });
+        addPause(rand(360, 580), '确认线路', 'pause_confirm');
+      } else {
+        // 绿线敏感区边界（约 3.5°~5.2°）：大角度先分段划到敏感区边缘，进入后自动慢速精瞄
+        const sensitiveEdgeDeg = rand(3.2, 5.0);
+        if (remDeg > sensitiveEdgeDeg + 3.0) {
+          const edgeAngle = targetAngle - remSign * sensitiveEdgeDeg * DEG;
+          const coarseSpanDeg = Math.abs(edgeAngle - curAngle) * 180 / Math.PI;
+          const coarseSegs = coarseSpanDeg > 80 ? 3 : (coarseSpanDeg > 28 ? 2 : 1);
+
+          for (let i = 0; i < coarseSegs; i++) {
+            const isLastCoarse = i === coarseSegs - 1;
+            const nextA = isLastCoarse
+              ? edgeAngle
+              : (curAngle + (edgeAngle - curAngle) * rand(0.48, 0.68));
+            const stepDeg = Math.abs(nextA - curAngle) * 180 / Math.PI;
+            addAim(nextA, clamp(320 + stepDeg * rand(4.8, 7.2), 340, 960), '粗瞄中', {
+              easeKind: 'hand',
+              jitterRad: rand(0.08, 0.24) * DEG * (i % 2 === 0 ? 1 : -1),
+            });
+            addPause(rand(260, 480) + dp.potting * 160, '观察瞄准线', 'pause_mid');
+          }
+        }
+
+        // 进入绿线敏感区后的精细收敛（不强行大反跳，仅根据难度做 1~3 步自然逼近）
+        const fineCount = (scen === 'precision_pot' || scen === 'escape_snooker')
+          ? (dp.potting > 0.62 ? 3 : 2)
+          : (dp.potting > 0.38 ? 2 : 1);
+
+        if (fineCount === 1) {
+          addAim(targetAngle, rand(420, 680) + dp.potting * 220, '精瞄袋心', {
+            easeKind: 'fine',
+            exactAtEnd: true,
+          });
+          addPause(rand(420, 680) + dp.potting * 180, '确认线路', 'pause_confirm');
+        } else {
+          // 第一步进入极小偏差区（顺势略过或略欠 0.45°~1.1°），随后收敛回正
+          let curErrDeg = (Math.random() < 0.65 ? remSign : -remSign) * rand(0.45, 0.95 + dp.potting * 0.45);
+          for (let f = 0; f < fineCount; f++) {
+            const isFinal = f === fineCount - 1;
+            const destA = isFinal ? targetAngle : (targetAngle + curErrDeg * DEG);
+            addAim(destA, rand(340, 540) + dp.potting * 180, isFinal ? '锁定袋心' : '精瞄微调', {
+              easeKind: 'fine',
+              jitterRad: isFinal ? 0 : rand(0.03, 0.08) * DEG,
+              exactAtEnd: isFinal,
+              tag: isFinal ? 'core_aim' : 'fine_extra',
+            });
+            addPause(rand(380, 620) + dp.potting * 180, '确认线路', isFinal ? 'pause_confirm' : 'fine_extra');
+            curErrDeg = -curErrDeg * rand(0.32, 0.48);
+          }
+        }
+      }
+
+      // ==================== 3. 情境化加塞调整与下塞复核 ====================
+      const tipDist = Math.hypot(safeTip.x - curTip.x, safeTip.y - curTip.y);
+      if (tipDist > 0.025) {
+        addPause(rand(260, 440), '准备调塞', 'pause_tip');
+        if (scen === 'spin_control' || tipDist > 0.22) {
+          // 强加塞/偏塞：分两步微调到位，并复核一次瞄准线
+          const nearTip = clampTipToDisk(
+            curTip.x + (safeTip.x - curTip.x) * rand(0.76, 0.92),
+            curTip.y + (safeTip.y - curTip.y) * rand(0.76, 0.92),
+          );
+          addTip(nearTip, rand(360, 560) + tipDist * 420, '调整加塞', { arcOffset: rand(-0.04, 0.04) });
+          addPause(rand(240, 420), '核对击点', 'pause_tip');
+          addTip(safeTip, rand(220, 360), '微调加塞', { arcOffset: 0 });
+          addPause(rand(420, 720), '确认加塞', 'pause_tip');
+
+          if (dp.sideSpin) {
+            const recheckOff = sess.fineSideBias * rand(0.12, 0.24) * DEG;
+            addAim(targetAngle + recheckOff, rand(240, 360), '下塞复核', { easeKind: 'fine', tag: 'recheck' });
+            addPause(rand(280, 460), '下塞复核', 'recheck');
+            addAim(targetAngle, rand(240, 360), '锁定方向', { easeKind: 'fine', exactAtEnd: true, tag: 'recheck' });
+            addPause(rand(320, 520), '确认线路', 'recheck');
+          }
+        } else {
+          // 轻度高低杆：一步平滑移到位
+          addTip(safeTip, rand(300, 520) + tipDist * 360, '调整击点', { arcOffset: rand(-0.025, 0.025) });
+          addPause(rand(320, 520), '确认击点', 'pause_tip');
+        }
+      }
+
+      // ==================== 4. 情境化拉杆蓄力（走位敏感/防守更重视试拉与控力） ====================
+      const basePullProb = scen === 'tap_in' ? 0
+        : (scen === 'safety_tactical' || scen === 'precision_pot') ? 0.58
+        : (dp.positioning > 0.48 ? 0.45 : 0.22);
+      const doPracticePull = Math.random() < clamp(basePullProb + sess.practicePullBias, 0, 0.78);
+
+      if (doPracticePull) {
+        const probePwr = clamp(safePower * rand(0.48, 0.72), 10, 80);
+        addPower(6, probePwr, rand(460, 760), '试拉蓄力', 'practice_pull');
+        addPause(rand(300, 520), '感受力度', 'practice_pull');
+        addPower(probePwr, rand(8, 15), rand(300, 480), '收杆重稳', 'practice_pull');
+        addPause(rand(320, 540), '重新稳杆', 'practice_pull');
+      }
+
+      const needPowerTrim = scen !== 'tap_in' && (dp.positioning > 0.30 || scen === 'safety_tactical' || Math.random() < 0.55);
+      if (needPowerTrim) {
+        const nearPwr = clamp(safePower + (Math.random() < 0.58 ? -1 : 1) * rand(3.5, 8.5), 10, 98);
+        addPower(6, nearPwr, rand(540, 860) + (safePower / 100) * 300, '拉杆蓄力', 'core_power');
+        addPause(rand(340, 600) + dp.positioning * 220, '微调力度', 'pause_power');
+        addPower(nearPwr, safePower, rand(280, 460), '锁定力度', 'core_power');
+      } else {
+        addPower(6, safePower, rand(520, 820) + (safePower / 100) * 260, '拉杆蓄力', 'core_power');
+      }
+
+      // ==================== 5. 稳杆停顿 ====================
+      const holdMs = scen === 'tap_in'
+        ? rand(360, 540)
+        : rand(520, 860) + dp.combined * rand(120, 260);
+      addPause(holdMs, '稳杆出杆', 'pause_hold');
+
+      // ==================== 6. 步骤裁剪式时间预算（取代全局暴力缩放） ====================
+      const sumDur = (arr) => arr.reduce((acc, s) => acc + s.durMs, 0);
+      let activeSteps = steps.slice();
+      let prunedSteps = 0;
+      let wasTimeCapped = false;
+
+      // 偏快模式 (~9s) 或对战房倒计时上限
+      let budgetMs = null;
+      if (humanMode === 'fast') {
+        budgetMs = Math.round(sumDur(activeSteps) * 0.74);
+      }
+      if (Number.isFinite(remainingTurnMs) && remainingTurnMs > 0) {
+        const safeCap = Math.max(2400, remainingTurnMs - 4500);
+        if (budgetMs == null || safeCap < budgetMs) {
+          budgetMs = safeCap;
+          wasTimeCapped = true;
+        }
+      }
+
+      if (budgetMs != null && sumDur(activeSteps) > budgetMs) {
+        // 按真人赶时间优先级依次裁剪非核心步骤，保持单步手势物理速度不畸变
+        const pruneTags = ['practice_pull', 'glance', 'recheck', 'fine_extra'];
+        for (const tag of pruneTags) {
+          if (sumDur(activeSteps) <= budgetMs) break;
+          const beforeLen = activeSteps.length;
+          activeSteps = activeSteps.filter((s) => s.tag !== tag);
+          prunedSteps += (beforeLen - activeSteps.length);
+        }
+
+        // 重新串联裁剪后的角度/力度起点，确保动作绝对连续无跳变
+        let chainAngle = startAngle;
+        let chainTip = { x: startTip.x, y: startTip.y };
+        for (const s of activeSteps) {
+          if (s.type === 'aim') {
+            s.fromAngle = chainAngle;
+            chainAngle = s.toAngle;
+          } else if (s.type === 'tip') {
+            s.fromTip = { x: chainTip.x, y: chainTip.y };
+            chainTip = { x: s.toTip.x, y: s.toTip.y };
+          }
+        }
+
+        // 若仍超出预算，先温和缩短停顿（保留至少 55% 停顿感）
+        if (sumDur(activeSteps) > budgetMs) {
+          const pauseTotal = activeSteps.filter((s) => s.type === 'pause').reduce((a, s) => a + s.durMs, 0);
+          const excess = sumDur(activeSteps) - budgetMs;
+          if (pauseTotal > 0) {
+            const pScale = clamp(1 - (excess / pauseTotal), 0.50, 1.0);
+            for (const s of activeSteps) {
+              if (s.type === 'pause') s.durMs = Math.max(120, Math.round(s.durMs * pScale));
+            }
+          }
+        }
+
+        // 仅在极端倒计时吃紧时，对剩余动作做最后兜底压缩，绝不超时判负
+        const curTotal = sumDur(activeSteps);
+        if (curTotal > budgetMs) {
+          const ratio = clamp(budgetMs / curTotal, 0.25, 1.0);
+          for (const s of activeSteps) {
+            s.durMs = Math.max(90, Math.round(s.durMs * ratio));
+          }
+        }
+      }
+
+      // 编译为带起止时间戳的时间轴
+      const segments = [];
+      let cursorMs = 0;
+      let aimSegments = 0;
+      for (const s of activeSteps) {
+        if (s.type === 'aim') aimSegments++;
+        segments.push({ ...s, startMs: cursorMs, endMs: cursorMs + s.durMs });
+        cursorMs += s.durMs;
+      }
+
+      return {
+        segments,
+        totalMs: cursorMs,
+        scenario: scen,
+        diffProfile: dp,
+        aimSegments,
+        prunedSteps,
+        wasTimeCapped,
+        breakStreak: sess.breakStreak,
+      };
+    },
+
+    executeDecision(decision, state) {
+      try {
+      this.cancelAimAnimation();
+      const core = getLiveCoreInstance();
+      if (!core) {
+        this.stop('未找到游戏核心实例，已停止人机代打');
+        return;
+      }
+
+      // 再次核验球权与权限
+      const liveState = readState() || state;
+      const turn = this.checkTurnOwnership(liveState);
+      if (!turn.canPlay) {
+        this.phase = 'wait_turn';
+        this.statusText = `🤖 人机代打：${turn.label}`;
+        return;
+      }
+
+      this.phase = 'executing';
+      const safeTip = clampTipToDisk(decision.tip && decision.tip.x, decision.tip && decision.tip.y);
+      const safePower = clamp(Math.round(Number(decision.power) || 35), 20, 100);
+      const nextAngle = Math.atan2(decision.dir.y, decision.dir.x);
+
+      const applyDirAngle = (ang, exactDir = null) => {
+        const d = exactDir || { x: Math.cos(ang), y: Math.sin(ang) };
+        try {
+          if (typeof core.setDirection === 'function') core.setDirection(d);
+          else if (typeof core.setAimDirection === 'function') core.setAimDirection(d);
+          else if (typeof core.setAimAngle === 'function') core.setAimAngle(ang);
+        } catch (err) {
+          devLog('warn', '[人机代打] 设置方向异常:', err);
+        }
+      };
+
+      const applyTipPos = (tx, ty) => {
+        try {
+          const canTip = (typeof core.canAdjustTip !== 'function') || core.canAdjustTip();
+          if (canTip && typeof core.setTip === 'function') {
+            const ct = clampTipToDisk(tx, ty);
+            core.setTip({ x: ct.x, y: ct.y });
+          }
+        } catch (err) {
+          devLog('warn', '[人机代打] 设置加塞异常:', err);
+        }
+      };
+
+      // 若处于指定彩球阶段，先自动 nominate
+      try {
+        const rs = liveState && liveState.ruleState;
+        if (rs && rs.requiresNomination && decision.ball && decision.ball.kind && typeof core.nominate === 'function') {
+          core.nominate(decision.ball.kind);
+        }
+      } catch (err) {
+        devLog('warn', '[人机代打] 指定彩球异常:', err);
+      }
+
+      const tipDesc = formatTipEnglish(safeTip);
+      if (decision.kind === 'attack' && decision.pocket) {
+        const prefix = decision.is15thBlack
+          ? '🏆 第15黑→叫黄：'
+          : (decision.mode147Active ? '🏆 147冲刺：' : '🤖 人机进攻：');
+        this.statusText = `${prefix}${kindLabel(decision.ball.kind)}→${decision.pocket.label} · 力度${safePower}% · ${tipDesc}`;
+      } else if (decision.kind === 'safety') {
+        this.statusText = `🤖 人机防守：${decision.isBreakOff ? '标准开球' : '做斯诺克'} · 力度${safePower}%`;
+      } else {
+        this.statusText = `🤖 人机解球：单库解${kindLabel(decision.ball && decision.ball.kind)} · 力度${safePower}%`;
+      }
+      showToast(this.statusText, 1600);
+
+      const fireFinalShot = () => {
+        if (!this.running) return;
+        const liveTurn = this.checkTurnOwnership(readState());
+        if (!liveTurn.canPlay) {
+          this.phase = 'wait_turn';
+          this.statusText = `🤖 人机代打：${liveTurn.label}`;
+          return;
+        }
+        // 出杆前锁定最终精确方向与加塞，确保 100% 物理精准
+        applyDirAngle(nextAngle, decision.dir);
+        applyTipPos(safeTip.x, safeTip.y);
+
+        const preState = readState() || state;
+        const preMode = detectCurrentRoomMode(preState);
+        const isPracticeShot = Boolean(
+          (preMode && preMode.mode === 'practice') || /^\/practice\/?$/i.test(location.pathname)
+        );
+        const preObjs = activeObjectBalls(preState);
+        const prePlayers = Array.isArray(preState && preState.players) ? preState.players : [];
+        const preP1 = prePlayers.find((p) => p && String(p.id) === String(preState.currentPlayerId || 'p1')) || prePlayers[0];
+        this._preShotMeta = {
+          isPractice: isPracticeShot,
+          targetId: decision.ball && decision.ball.id != null ? String(decision.ball.id) : null,
+          targetKind: decision.ball && decision.ball.kind ? String(decision.ball.kind) : null,
+          decisionKind: decision.kind,
+          shotSeq: preState && preState.shotSeq != null ? preState.shotSeq : null,
+          redCount: preObjs.filter((b) => b.kind === 'red').length,
+          score: preP1 && Number.isFinite(Number(preP1.score)) ? Number(preP1.score) : null,
+          pottedIdsBefore: new Set((preState && Array.isArray(preState.balls) ? preState.balls : []).filter((b) => b && b.potted).map((b) => String(b.id))),
+        };
+
+        try {
+          if (typeof core.setPower === 'function') core.setPower(safePower);
+          const res = typeof core.shoot === 'function' ? core.shoot(performance.now()) : false;
+          if (res === false) {
+            simulatePowerSliderPullAndRelease(null, safePower);
+          }
+        } catch (err) {
+          devLog('warn', '[人机代打] 出杆异常:', err);
+        }
+        this._lastShotAt = performance.now();
+        this._stallRetries = 0;
+        this.phase = 'wait_settle';
+      };
+
+      const humanMode = this.getHumanAimMode();
+      _lastRequestedShotPower = safePower;
+      _lastRequestedShotAt = performance.now();
+
+      const sessionProfile = this.getHumanSessionProfile();
+      if (decision.kind === 'attack') sessionProfile.breakStreak = (sessionProfile.breakStreak || 0) + 1;
+      else sessionProfile.breakStreak = 0;
+
+      // 极速直出模式（关闭拟人节奏时）
+      if (humanMode === 'off') {
+        powerLock.beginAutoShotBypass(5500);
+        applyDirAngle(nextAngle, decision.dir);
+        applyTipPos(safeTip.x, safeTip.y);
+        try {
+          ShotRecorder.recordHumanTelemetry({
+            humanMode: 'off',
+            scenario: 'instant',
+            plannedMs: 90,
+            actualMs: 90,
+          });
+        } catch (_) {}
+        this._shootTimer = setTimeout(() => {
+          this._shootTimer = null;
+          fireFinalShot();
+        }, 90);
+        return;
+      }
+
+      // v1.9.51：情境驱动拟人动作编排 + 绿线敏感区自然减速 + 步骤裁剪时间预算 + 连续浮点拉杆
+      const liveAimDir = liveState && liveState.aim && liveState.aim.direction;
+      const startAngle = (liveAimDir && Number.isFinite(Number(liveAimDir.x)) && Number.isFinite(Number(liveAimDir.y)) &&
+        (Math.abs(Number(liveAimDir.x)) > 1e-6 || Math.abs(Number(liveAimDir.y)) > 1e-6))
+        ? Math.atan2(Number(liveAimDir.y), Number(liveAimDir.x))
+        : nextAngle;
+
+      let startTip = { x: 0, y: 0 };
+      try {
+        if (typeof core.getTip === 'function') {
+          const gt = core.getTip();
+          if (gt && Number.isFinite(Number(gt.x)) && Number.isFinite(Number(gt.y))) {
+            startTip = { x: Number(gt.x), y: Number(gt.y) };
+          }
+        }
+      } catch (_) {}
+
+      const diffProfile = this.computeShotDifficultyProfile(decision, liveState, safeTip, safePower);
+      const scenario = this.classifyShotScenario(decision, diffProfile);
+      const remainingTurnMs = this.detectTurnRemainingMs(liveState);
+      const routine = this.buildHumanRoutineTimeline({
+        startAngle,
+        nextAngle,
+        exactDir: decision.dir,
+        startTip,
+        safeTip,
+        safePower,
+        diffProfile,
+        scenario,
+        sessionProfile,
+        humanMode,
+        remainingTurnMs,
+      });
+
+      // 按本杆实际规划耗时动态延长力度锁放行窗口，避免长思考后力度锁干扰
+      powerLock.beginAutoShotBypass(Math.max(8000, Math.round(routine.totalMs + 5500)));
+
+      const baseStatus = this.statusText;
+      const animStart = performance.now();
+      let segIdx = 0;
+
+      const stepAnim = (nowTs) => {
+        try {
+          if (!this.running || this.phase !== 'executing') {
+            this._aimAnimRaf = null;
+            return;
+          }
+          const elapsed = nowTs - animStart;
+          while (segIdx < routine.segments.length && elapsed >= routine.segments[segIdx].endMs) {
+            const doneSeg = routine.segments[segIdx];
+            if (doneSeg.type === 'aim') {
+              applyDirAngle(doneSeg.toAngle, doneSeg.exactAtEnd ? decision.dir : null);
+            } else if (doneSeg.type === 'tip') {
+              applyTipPos(doneSeg.toTip.x, doneSeg.toTip.y);
+            } else if (doneSeg.type === 'power') {
+              try {
+                if (typeof core.setPower === 'function') {
+                  const pVal = clamp(Math.round(doneSeg.toPower * 10) / 10, 5, 100);
+                  core.setPower(pVal);
+                }
+              } catch (_) {}
+            }
+            segIdx++;
+          }
+
+          if (segIdx >= routine.segments.length) {
+            this._aimAnimRaf = null;
+            powerLock.beginAutoShotBypass(5500);
+            _lastRequestedShotPower = safePower;
+            _lastRequestedShotAt = performance.now();
+            this.statusText = baseStatus;
+            try {
+              ShotRecorder.recordHumanTelemetry({
+                humanMode,
+                scenario: routine.scenario,
+                pottingDifficulty: Math.round(routine.diffProfile.potting * 100) / 100,
+                positioningDifficulty: Math.round(routine.diffProfile.positioning * 100) / 100,
+                combinedDifficulty: Math.round(routine.diffProfile.combined * 100) / 100,
+                plannedMs: routine.totalMs,
+                actualMs: Math.round(performance.now() - animStart),
+                aimSegments: routine.aimSegments,
+                prunedSteps: routine.prunedSteps,
+                wasTimeCapped: routine.wasTimeCapped,
+                breakStreak: routine.breakStreak,
+              });
+            } catch (_) {}
+            fireFinalShot();
+            return;
+          }
+
+          const seg = routine.segments[segIdx];
+          if (seg.stageLabel) {
+            this.statusText = `${baseStatus} · ${seg.stageLabel}`;
+          }
+          const span = Math.max(1, seg.endMs - seg.startMs);
+          const u = clamp((elapsed - seg.startMs) / span, 0, 1);
+
+          if (seg.type === 'aim') {
+            const p = this.evalHumanEase(u, seg.easeKind || 'hand');
+            const jitter = seg.jitterRad ? (Math.sin(u * Math.PI * (seg.jitterFreq || 2.5)) * Math.sin(u * Math.PI) * seg.jitterRad) : 0;
+            const curAng = seg.fromAngle + (seg.toAngle - seg.fromAngle) * p + jitter;
+            applyDirAngle(curAng);
+          } else if (seg.type === 'tip') {
+            const p = this.evalHumanEase(u, seg.easeKind || 'hand');
+            const arc = seg.arcOffset ? (Math.sin(u * Math.PI) * seg.arcOffset) : 0;
+            const dx = seg.toTip.x - seg.fromTip.x;
+            const dy = seg.toTip.y - seg.fromTip.y;
+            const dLen = Math.hypot(dx, dy) || 1;
+            const nx = -dy / dLen;
+            const ny = dx / dLen;
+            applyTipPos(
+              seg.fromTip.x + dx * p + nx * arc,
+              seg.fromTip.y + dy * p + ny * arc,
+            );
+          } else if (seg.type === 'power') {
+            const p = this.evalHumanEase(u, seg.easeKind || 'pull');
+            // 蓄力过程采用 0.1 精度连续浮点力度，消除 1% 阶梯跳格感；最终出杆仍锁定精确 safePower
+            const pwr = clamp(Math.round((seg.fromPower + (seg.toPower - seg.fromPower) * p) * 10) / 10, 5, 100);
+            try {
+              if (typeof core.setPower === 'function') core.setPower(pwr);
+            } catch (_) {}
+          }
+
+          this._aimAnimRaf = requestAnimationFrame(stepAnim);
+        } catch (err) {
+          this._aimAnimRaf = null;
+          devLog('error', '[人机代打] 拟人滑动动画异常:', err);
+          this.stop('人机滑动出杆异常，已暂停');
+        }
+      };
+
+      this._aimAnimRaf = requestAnimationFrame(stepAnim);
+      } catch (err) {
+        this.cancelAimAnimation();
+        devLog('error', '[人机代打] 执行出杆异常:', err);
+        this.stop('人机执行出杆异常，已暂停');
+      }
+    },
+
+    onFrame(state, shot, still) {
+      if (!this.running) return;
+      if (!state || isSettlementOrGameOverScreen(state) || isLobbyOrNonTableScreen(state)) {
+        this.stop('对局结束或离开球桌，人机代打已停止');
+        return;
+      }
+
+      const rs = state.ruleState || {};
+      if (state.frameOver || state.matchOver || rs.phase === 'frameOver') {
+        this.stop('本局已结束，人机代打已停止');
+        return;
+      }
+
+      const now = performance.now();
+
+      if (this.phase === 'wait_settle') {
+        // 击球后必须等所有球完全停稳且超过 900ms 再重新判定球权（避免犯规/换权前抢杆）
+        if (!shot && still && (now - this._lastShotAt) > 900) {
+          const meta = this._preShotMeta;
+          this._preShotMeta = null;
+          if (meta && meta.isPractice) {
+            const lrr = rs && rs.lastRuleResult ? rs.lastRuleResult : null;
+            let isFoul = false;
+            let isPotted = false;
+
+            if (lrr && typeof lrr.foul === 'boolean') {
+              isFoul = Boolean(lrr.foul);
+              const pottedList = Array.isArray(lrr.pottedBallIds) ? lrr.pottedBallIds : [];
+              isPotted = !isFoul && pottedList.length > 0;
+            } else {
+              // 练球房无 lastRuleResult 时，用出杆前快照兜底判定犯规/进袋
+              const curCue = getCueBall(state);
+              const curObjs = activeObjectBalls(state);
+              const curRedCount = curObjs.filter((b) => b.kind === 'red').length;
+              const curPlayers = Array.isArray(state.players) ? state.players : [];
+              const curP1 = curPlayers.find((p) => p && String(p.id) === String(state.currentPlayerId || 'p1')) || curPlayers[0];
+              const curScore = curP1 && Number.isFinite(Number(curP1.score)) ? Number(curP1.score) : null;
+
+              if (!curCue || curCue.potted || Boolean(rs.cueBallInHand)) {
+                isFoul = true;
+              } else if (meta.targetKind === 'red') {
+                isPotted = curRedCount < meta.redCount;
+              } else if (curScore != null && meta.score != null && curScore > meta.score) {
+                isPotted = true;
+              } else if (meta.targetId) {
+                const stillOnTable = curObjs.some((b) => String(b.id) === meta.targetId);
+                isPotted = !stillOnTable;
+              }
+            }
+
+            if (isFoul) {
+              this.stop('⚠️ 人机犯规，已交出球权由你击打');
+              return;
+            }
+            if (!isPotted) {
+              this.stop('🔄 人机未进球，已交出球权由你击打');
+              return;
+            }
+          }
+          this.phase = 'wait_turn';
+        } else if (!shot && still && (now - this._lastShotAt) > 2500) {
+          // 防卡死自愈：出杆后超过 2.5s 台面毫无反应则重新进入等待球权
+          this._stallRetries++;
+          if (this._stallRetries >= 3) {
+            this.stop('连续出杆无响应，人机代打已暂停');
+            return;
+          }
+          this.phase = 'wait_turn';
+        }
+        return;
+      }
+
+      if (this.phase === 'executing') return;
+
+      // 球体仍在运动中（含对手击球过程中）：绝不操作
+      if (shot || !still) {
+        this._thinkJob = null;
+        this.phase = 'wait_turn';
+        this.statusText = '🤖 人机代打：球体运动中...';
+        return;
+      }
+
+      // 校验球权与裁决状态
+      const turn = this.checkTurnOwnership(state);
+      if (!turn.canPlay) {
+        this._thinkJob = null;
+        this.phase = 'wait_turn';
+        this.statusText = `🤖 人机代打：${turn.label}`;
+        return;
+      }
+
+      if (this.phase === 'thinking') {
+        this.stepThinking();
+        return;
+      }
+
+      // 若物理引擎仍在加载中，最多等待 3 秒待其就绪，避免首杆退回无仿真几何击球
+      if (engineSim.status === 'loading' && (now - this._startedAt) < 3000) {
+        this.statusText = '🤖 人机代打：等待物理引擎就绪...';
+        return;
+      }
+
+      // wait_turn 且已确认我方球权 + 静止：留 350ms 规则结算缓冲后启动思考
+      if (now - this._lastShotAt > 900 && now - this._lastThinkDoneAt > 350) {
+        this.startThinking(state);
+        this._lastThinkDoneAt = now;
+      }
+    },
+  };
+
   /* ================================================================== */
   /* 【每日挑战全自动连打 v1.7.11】                                        */
   /* 入口埋点 → 进房免点击自动开局 → 清台自动领取 → 自动下一关 → 8/8     */
@@ -3914,7 +8169,7 @@
     try { s.removeItem(DAILY_ENTRY_KEY); } catch (_) {}
   }
 
-  // 点击“开始自动化完成每日挑战”后，成功进入挑战房时自动收起控制面板。
+  // 点击“开始自动化完成每日挑战”后，进入挑战房时自动收起控制面板。
   // 用 sessionStorage 记录，确保跳转/刷新后仍能触发一次。
   function requestDailyAutoCollapse() {
     const s = dailySession();
@@ -4176,6 +8431,15 @@
       }
     },
 
+    // 启动自动完成后立即收起控制面板，把屏幕让给球桌
+    collapsePanelForAutoRun() {
+      try {
+        if (typeof ui !== 'undefined' && ui && typeof ui.setCollapsed === 'function') {
+          ui.setCollapsed(true);
+        }
+      } catch (_) {}
+    },
+
     async fetchActivitiesOnce(timeoutMs) {
       const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
       let timer = null;
@@ -4287,6 +8551,8 @@
           this._claimTries = 0;
           this._lastClaimPollAt = 0;
           this.save();
+          this.collapsePanelForAutoRun();
+          requestDailyAutoCollapse();
           this.notify('💰 发现已清台未领取「' + cname + '」，正在补齐奖励…', 'info', 4500);
           this.updatePanel();
           this.claimReward(completed.id);
@@ -4306,10 +8572,7 @@
           this.startedAt = 0;
           this.clearAt = 0;
           this.save();
-          // 已在挑战房：点击启动后立即收起控制面板
-          try {
-            if (typeof ui !== 'undefined' && ui && typeof ui.setCollapsed === 'function') ui.setCollapsed(true);
-          } catch (_) {}
+          this.collapsePanelForAutoRun();
           this.notify('▶️ 已在「' + rname + '」挑战房，继续自动击球（进度 ' + claimed + '/' + total + '）', 'info', 4500);
           this.updatePanel();
           return { ok: true, inRoom: room.id, claimed, total };
@@ -4344,11 +8607,11 @@
         this.phase = 'advancing';
         this.clearAt = 0;
         this.save();
+        this.collapsePanelForAutoRun();
+        requestDailyAutoCollapse();
         this.notify('🚀 已开始自动完成每日挑战：当前 ' + claimed + '/' + total + '，剩余 ' + (total - claimed) + ' 关，正在进入「' + nname + '」', 'success', 5200);
         this.updatePanel();
         devLog('info', '[每日挑战] 面板一键启动，下一关', next.id);
-        // 进入挑战房成功后自动收起控制面板（跨跳转/刷新仍有效）
-        requestDailyAutoCollapse();
 
         if (!/^\/$/.test(location.pathname)) {
           if (this._navTimer) { clearTimeout(this._navTimer); this._navTimer = null; }
@@ -4405,11 +8668,7 @@
       if (room) {
         // 点击“开始自动化完成每日挑战”后，成功进入挑战房 → 自动收起控制面板
         if (consumeDailyAutoCollapse()) {
-          try {
-            if (typeof ui !== 'undefined' && ui && typeof ui.setCollapsed === 'function') {
-              ui.setCollapsed(true);
-            }
-          } catch (_) {}
+          this.collapsePanelForAutoRun();
         }
         const sameRoom = this.currentId === room.id;
         if (!sameRoom) {
@@ -5010,10 +9269,6 @@
   let _lastScreenTapTime = 0;
   let _lastScreenTapPos = { x: 0, y: 0 };
   let _screenTapCount = 0;
-  let _pendingDoubleTapTimer = null;
-  let _lastTwoFingerTapTime = 0;
-  let _lastTwoFingerTapPos = { x: 0, y: 0 };
-  let _twoFingerTapCount = 0;
 
   function togglePanelCircleVisibility() {
     let handled = false;
@@ -5117,9 +9372,18 @@
       if (e.code === 'Escape' || e.key === 'Escape') {
         let runnerPlaying = false;
         try { runnerPlaying = Boolean(typeof DailyRunner !== 'undefined' && DailyRunner && DailyRunner.phase === 'playing'); } catch (_) {}
-        if (DailyChallengeEngine.running || runnerPlaying) {
-          DailyChallengeEngine.stop('已按下ESC停止每日挑战自动化击球');
-          try { if (typeof DailyRunner !== 'undefined' && DailyRunner) DailyRunner.pause('已按下ESC停止每日挑战自动连打'); } catch (_) {}
+        const activeAi = (typeof resolveActiveAutoPlayAI === 'function') ? resolveActiveAutoPlayAI() : AutoPlayAI;
+        const aiRunning = Boolean(
+          (activeAi && activeAi.running) ||
+          (typeof AutoPlayAI !== 'undefined' && AutoPlayAI && AutoPlayAI.running)
+        );
+        if (aiRunning || DailyChallengeEngine.running || runnerPlaying) {
+          if (activeAi && activeAi.running) activeAi.stop('已按下ESC停止人机代打');
+          if (typeof AutoPlayAI !== 'undefined' && AutoPlayAI && AutoPlayAI !== activeAi && AutoPlayAI.running) {
+            AutoPlayAI.stop('已按下ESC停止人机代打');
+          }
+          if (DailyChallengeEngine.running) DailyChallengeEngine.stop('已按下ESC停止每日挑战自动化击球');
+          try { if (runnerPlaying && typeof DailyRunner !== 'undefined' && DailyRunner) DailyRunner.pause('已按下ESC停止每日挑战自动连打'); } catch (_) {}
           e.preventDefault();
           e.stopPropagation();
           return;
@@ -5200,6 +9464,52 @@
   const REMOTE_BRIDGE_KEY = '__snookerAimRemoteBridge__';
   let _remoteDebugState = null;
 
+  // 解析真正承载球桌窗口的 AutoPlayAI 实例（解决控制面板在顶层、球桌在子 iframe 时的跨窗失联）
+  function resolveActiveAutoPlayAI() {
+    if (window === window.top) {
+      try {
+        const remote = readActiveRemoteDebug();
+        const ownerAi = remote && remote.ownerWin && remote.ownerWin.__snookerAimAssistant__ &&
+          remote.ownerWin.__snookerAimAssistant__.AutoPlayAI;
+        if (ownerAi) return ownerAi;
+      } catch (_) {}
+      // 兜底：遍历候选子窗口，优先定位包含活跃球桌画布的 iframe 实例
+      const wins = collectCandidateWindows();
+      for (const w of wins) {
+        if (!w || w === window) continue;
+        try {
+          if (w.__snookerAimAssistant__ && w.__snookerAimAssistant__.AutoPlayAI &&
+              w.document && findGameCanvasInDoc(w.document)) {
+            return w.__snookerAimAssistant__.AutoPlayAI;
+          }
+        } catch (_) {}
+      }
+    }
+    return AutoPlayAI;
+  }
+
+  function resolveActiveShotRecorder() {
+    if (window === window.top) {
+      try {
+        const remote = readActiveRemoteDebug();
+        const ownerRec = remote && remote.ownerWin && remote.ownerWin.__snookerAimAssistant__ &&
+          remote.ownerWin.__snookerAimAssistant__.ShotRecorder;
+        if (ownerRec) return ownerRec;
+      } catch (_) {}
+      const wins = collectCandidateWindows();
+      for (const w of wins) {
+        if (!w || w === window) continue;
+        try {
+          if (w.__snookerAimAssistant__ && w.__snookerAimAssistant__.ShotRecorder &&
+              w.document && findGameCanvasInDoc(w.document)) {
+            return w.__snookerAimAssistant__.ShotRecorder;
+          }
+        } catch (_) {}
+      }
+    }
+    return ShotRecorder;
+  }
+
   function setupTopMessageListener() {
     if (window !== window.top) return;
     window.addEventListener('message', (e) => {
@@ -5207,6 +9517,14 @@
       if (!d || typeof d !== 'object') return;
       if (d.type === 'SNOOKER_AIM_DEBUG_SYNC' && typeof d.text === 'string') {
         _remoteDebugState = { text: d.text, ts: Date.now() };
+      } else if (d.type === 'SNOOKER_AIM_AUTOPLAY_SYNC') {
+        try {
+          if (ui && typeof ui.updateAutoPlayBtn === 'function') ui.updateAutoPlayBtn();
+        } catch (_) {}
+      } else if (d.type === 'SNOOKER_AIM_RECORDER_SYNC') {
+        try {
+          if (ui && typeof ui.updateRecorderBtns === 'function') ui.updateRecorderBtns();
+        } catch (_) {}
       }
     });
   }
@@ -5260,26 +9578,14 @@
     return hasGameSurface();
   }
 
-  /* 手机端便捷悬浮触控栏 (左下角UI已移除，由控制面板加号双击对齐完全替代) */
-  const mobileDock = {
-    el: null,
-    ensure() {
-      if (typeof document !== 'undefined' && document.body) {
-        document.querySelectorAll('#snooker-mobile-dock').forEach((e) => e.remove());
-      }
-    },
-  };
-
   function ensureUiBuilt() {
     if (shouldMountPanelInThisWindow()) {
       if (document.body) {
         ui.ensure();
-        mobileDock.ensure();
       } else {
         window.addEventListener('DOMContentLoaded', () => {
           if (shouldMountPanelInThisWindow()) {
             ui.ensure();
-            mobileDock.ensure();
           }
         }, { once: true });
       }
@@ -6841,7 +11147,13 @@
       ? objects.find((b) => b.id === ap.contactBallId) || null
       : null;
 
-    const targetBall = engBall || (geo && geo.ball) || null;
+    // 当前瞄准射线真正先碰到的球以几何为准。
+    // 不能直接信任可能滞后的 aimPrediction.contactBallId，否则会为更远的球
+    // 画出一条“看似对准袋口”的绿色线，实际母球会先撞到前面的球。
+    const targetBall = (geo && geo.ball) || null;
+    const aimPredictionMatchesTarget = Boolean(
+      engBall && targetBall && String(engBall.id) === String(targetBall.id)
+    );
     result.tip = tip;
     result.power = effPower;
 
@@ -6905,9 +11217,61 @@
           devLog('warn', '[反弹] 官方内核反弹复算调用异常', err);
         }
       }
+
+      // 母球先碰库、之后撞到的其他球：采集被撞球的完整轨迹（橙色）。
+      if (CONFIG.showHitBallTrajectory && CONFIG.engineSimEnabled && effPower > 2 &&
+          railHit && objects.length > 0) {
+        try {
+          const contactKey = [
+            'contacts',
+            Math.round(effPower * 10),
+            Math.round(d.x * 1000),
+            Math.round(d.y * 1000),
+            Math.round(cue.pos.x),
+            Math.round(cue.pos.y),
+            Math.round(vertAngle * 10),
+            Math.round(Number(tip && tip.x || 0) * 1000),
+            Math.round(Number(tip && tip.y || 0) * 1000),
+            (state.table && state.table.tableBoundaryId) || '',
+            allBalls.map((b) => `${b.id}:${Math.round(b.pos.x)}:${Math.round(b.pos.y)}`).join(','),
+          ].join('|');
+          const contactRes = engineSim.runShadow(
+            contactKey,
+            () => engineSim.buildPayload(state, {
+              direction: d,
+              power: effPower,
+              tip,
+              verticalAngle: vertAngle,
+            }),
+            { targetBallId: null, aimAngle: Math.atan2(d.y, d.x) }
+          );
+          if (contactRes && contactRes.hit && !contactRes.stale &&
+              Array.isArray(contactRes.movedBallPaths)) {
+            const maxCfg = Number(CONFIG.hitBallMaxCount);
+            const maxHitBalls = Number.isFinite(maxCfg) && maxCfg > 0
+              ? Math.min(maxCfg, 24)
+              : 24;
+            const hitList = [];
+            for (const hb of contactRes.movedBallPaths) {
+              if (!hb || hb.id == null || !Array.isArray(hb.path)) continue;
+              const path = hb.path
+                .filter((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y))
+                .map((p) => ({ x: p.x, y: p.y }));
+              if (path.length < 2) continue;
+              const matchedObj = objects.find((b) => b && String(b.id) === String(hb.id));
+              const ballKind = hb.kind || (matchedObj && matchedObj.kind) || null;
+              hitList.push({ id: hb.id, kind: ballKind, potted: Boolean(hb.potted), color: resolveHitBallColor(ballKind, hitList.length), path });
+              if (hitList.length >= maxHitBalls) break;
+            }
+            if (hitList.length) result.hitBallTrajectories = hitList;
+          }
+        } catch (err) {
+          devLog('warn', '[二次撞击轨迹] 直吃库路线采集异常', err);
+        }
+      }
       return result;
     }
-    if (ap && engBall && ap.hit === false) return result;
+    if (ap && aimPredictionMatchesTarget && ap.hit === false) return result;
 
     let G;
     const rcSelf = rayContact(cue.pos, d, targetBall);
@@ -6915,26 +11279,23 @@
     else if (geo && geo.ball === targetBall) G = geo.G;
     else return result;
 
-    const apUsable = ap && engBall && ap.hit !== false;
+    const apUsable = ap && aimPredictionMatchesTarget && ap.hit !== false;
 
-    let n = null;
-    let physics = false;
-    let tp = apUsable && Array.isArray(ap.targetPath) ? ap.targetPath : null;
-    if (!tp) {
-      const nAim = NativeWorkerBridge.latestAim;
-      if (nAim && nAim.hit && Array.isArray(nAim.targetPath) && nAim.targetPath.length >= 2 &&
-          (performance.now() - NativeWorkerBridge.lastAimTime < 600)) {
-        tp = nAim.targetPath;
-      }
-    }
-    if (tp && tp.length >= 2 && tp[0] && tp[1]) {
-      const cand = V.norm(V.sub(tp[1], tp[0]));
-      if (V.len(cand) > 1e-6) { n = cand; physics = true; }
-    }
-    if (!n) n = V.norm(V.sub(targetBall.pos, G));
+    // v1.9.32：绿色瞄准线严格使用当前帧实时几何连心线方向 nGeom，
+    // 不再用存在延迟或原生吸附的 aimPrediction/Worker targetPath 覆盖，彻底消除吸附袋口错觉。
+    const nGeom = V.norm(V.sub(targetBall.pos, G));
+    const n = nGeom;
+    const physics = false;
     if (V.len(n) < 1e-6) return result;
 
     const cutAngleDeg = Math.acos(clamp(V.dot(d, n), -1, 1)) * 180 / Math.PI;
+    result.aimDebug = {
+      geometricTargetId: geo && geo.ball ? geo.ball.id : null,
+      aimPredictionTargetId: engBall ? engBall.id : null,
+      aimPredictionMatchesTarget,
+      pathSource: physics ? 'prediction' : 'geometry',
+      cutDot: Math.round(V.dot(d, n) * 1000) / 1000,
+    };
 
     let pocket = null;
     let engineUsed = false;
@@ -6945,14 +11306,19 @@
     const targetRailHit = rayRailHit(targetBall.pos, n, boundX, boundY, pockets);
     const minPocketConfidence = clamp(Number(CONFIG.pocketMinConfidence) || 0, 0, 1);
     const pocketRailTolerance = Math.max(0, Number(CONFIG.pocketRailToleranceMm) || 0);
+    // 切角 >75° 时目标球几乎只能擦到，袋口路线不可信；
+    // 与自动击球的物理门槛保持一致，禁止生成袋口路线，避免“看似对准袋口”的误导。
+    const pocketCutOk = V.dot(d, n) >= 0.2588;
     for (const pk of pockets) {
+      if (!pocketCutOk) break;
       const comp = resolveCompensatedPocketTarget(targetBall.pos, pk, tableBoundsObj);
       const ev = evaluatePocket(targetBall.pos, n, pk, comp.targetPoint);
       if (!ev) continue;
       // v1.9.8：低置信度擦袋候选不再压制真实吃库路线。
       if (Number.isFinite(Number(ev.confidence)) && Number(ev.confidence) < minPocketConfidence) continue;
-      // 球心先到库边、晚到袋口时，按吃库路线处理；容差用于吸收球半径和袋口目标点差异。
-      if (targetRailHit && Number.isFinite(Number(targetRailHit.t)) && Number.isFinite(Number(ev.s)) &&
+      // 球心先到库边、晚到袋口时，按吃库路线处理；若射线本身直达袋口喉部 (jaw) 则豁免该过滤
+      if (targetRailHit && targetRailHit.axis !== 'jaw' &&
+          Number.isFinite(Number(targetRailHit.t)) && Number.isFinite(Number(ev.s)) &&
           Number(ev.s) > Number(targetRailHit.t) + pocketRailTolerance) continue;
       if (CONFIG.checkBlock &&
         pathBlocked(targetBall.pos, ev.enterPoint, objects, targetBall.id, state.cueBallId)) continue;
@@ -6997,12 +11363,60 @@
         : null,
       displayLengthMm: 0,
     };
+    // 优先执行官方物理引擎影子仿真（与母球/目标球同源）：
+    // 若官方引擎已就绪并产出目标球吃库轨迹，可直接跳过下方耗时的本地 18,000 步微模拟。
+    const vertAngle = resolveCueElevation(state);
+    let engine = null;
+    if (CONFIG.engineSimEnabled && effPower > 0) {
+      const engineKey = [
+        Math.round(effPower * 10),
+        Math.round(tip.x * 1000),
+        Math.round(tip.y * 1000),
+        Math.round(d.x * 10000),
+        Math.round(d.y * 10000),
+        Math.round(cue.pos.x * 10),
+        Math.round(cue.pos.y * 10),
+        Math.round(vertAngle * 10),
+        (state.table && state.table.tableBoundaryId) || '',
+        allBalls.map((b) => `${b.id}:${Math.round(b.pos.x * 10)}:${Math.round(b.pos.y * 10)}`).join(','),
+      ].join('|');
+
+      const aimAngle = Math.atan2(d.y, d.x);
+      const simContext = {
+        targetBallId: targetBall.id,
+        cuePos: { x: cue.pos.x, y: cue.pos.y },
+        contactPos: { x: G.x, y: G.y },
+        aimAngle,
+      };
+
+      // 内核就绪时优先走同步影子仿真 runShadow()，高耗时拖动自动降级异步
+      engine = engineSim.runShadow(engineKey, () => engineSim.buildPayload(state, {
+        direction: d,
+        power: effPower,
+        tip,
+        verticalAngle: vertAngle,
+      }), simContext);
+    }
+    result.engineSim = engine;
+
+    // 官方引擎命中目标必须与几何瞄准目标一致，否则 targetPath 属于另一颗球，
+    // 不能拿来当本杆目标球的停点/反弹线。
+    const engineTargetMatches = Boolean(
+      engine && engine.hit &&
+      engine.targetId != null &&
+      String(engine.targetId) === String(targetBall.id)
+    );
+    const engineTargetFresh = Boolean(
+      engineTargetMatches && !engine.stale &&
+      Array.isArray(engine.targetPath) && engine.targetPath.length >= 2
+    );
+
+    let reboundFromEngineSim = false;
     if (pocket) {
       objectEnd = pocket.enterPoint;
     } else {
       // 绿色目标球瞄准线：目标球是球心运动，库边碰撞点必须用球心有效边界
-      // (±1758.1, ±862.75)，不能用库木内沿 (±1784.35, ±889)；
-      // 之前多画了 26.25mm（一个球半径），导致预测第一库比真实轨迹远一截。
+      // (±1758.1, ±862.75)，不能用库木内沿 (±1784.35, ±889)。
       const railHit = targetRailHit || rayRailHit(targetBall.pos, n, boundX, boundY, pockets);
       const blockBall = CONFIG.checkBlock
         ? rayFirstBall(targetBall.pos, n, objects, new Set([targetBall.id, state.cueBallId]))
@@ -7013,11 +11427,66 @@
         targetReboundDebug.reason = 'blocked-before-rail';
       } else if (railHit) {
         objectEnd = railHit.point;
-        targetReboundDebug.reason = 'rail';
-        // 【v1.9.3 目标球专用物理微模拟】
-        // 不再用“纯滚动 + 几何反射”：从母球杆法/力度求目标球碰后 v/ω，
-        // 再单独做滑动→纯滚、侧旋衰减、库边冲量和多库折线。
-        if (CONFIG.showObjectRebound) {
+        const simConfirmedPot = Boolean(engineTargetFresh && engine && engine.potted);
+        const hitPocketJaw = railHit.axis === 'jaw';
+        const allowTargetRebound = CONFIG.showObjectRebound && !simConfirmedPot && !hitPocketJaw;
+        targetReboundDebug.reason = simConfirmedPot ? 'engine-potted' : (hitPocketJaw ? 'jaw' : 'rail');
+
+        // 优先直接从官方引擎 targetPath 截取第一库之后的反弹轨迹，免跑本地微模拟（仿真已进袋或直达袋口喉部时不画蓝线）
+        if (allowTargetRebound && engineTargetFresh) {
+          let engineReboundPts = null;
+          if (Array.isArray(engine.targetPathAfterRail) && engine.targetPathAfterRail.length >= 1) {
+            engineReboundPts = [{ x: objectEnd.x, y: objectEnd.y }];
+            for (const p of engine.targetPathAfterRail) {
+              if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+              const last = engineReboundPts[engineReboundPts.length - 1];
+              if (last && Math.hypot(p.x - last.x, p.y - last.y) < 0.5) continue;
+              engineReboundPts.push({ x: p.x, y: p.y });
+            }
+            if (engineReboundPts.length < 2) engineReboundPts = null;
+          }
+          if (!engineReboundPts) {
+            engineReboundPts = sliceEngineReboundPath(engine.targetPath, objectEnd);
+          }
+          if (engineReboundPts && engineReboundPts.length >= 2) {
+            const sampledRebound = samplePolylineByDistance(
+              engineReboundPts,
+              CONFIG.targetReboundSampleStepMm || 50
+            );
+            const engineReboundSegments = [];
+            for (let i = 0; i < sampledRebound.length - 1; i++) {
+              engineReboundSegments.push({
+                from: { x: sampledRebound[i].x, y: sampledRebound[i].y },
+                to: { x: sampledRebound[i + 1].x, y: sampledRebound[i + 1].y },
+                axis: null,
+              });
+            }
+            if (engineReboundSegments.length) {
+              reboundSegments = engineReboundSegments;
+              reboundDisplaySegments = engineReboundSegments;
+              reboundRestPoint = engineReboundPts[engineReboundPts.length - 1];
+              reboundRestExact = true;
+              reboundStopReason = 'engineSim';
+              reboundFromEngineSim = true;
+              targetReboundMeta = {
+                model: 'engineSim-target-path',
+                power: effPower,
+                cutAngleDeg,
+                engineTravelMm: polylineLength(engine.targetPath),
+                displayLengthMm: polylineLength(engineReboundPts),
+                bounces: detectJunctions(engineReboundPts).length,
+                restPoint: reboundRestPoint,
+                restExact: true,
+                stopReason: 'engineSim',
+                hitPocket: Boolean(engine.potted),
+                terminal: reboundRestPoint,
+              };
+            }
+          }
+        }
+
+        // 仅在允许绘制反弹线且官方引擎未产出吃库反弹时，回退到本地目标球物理微模拟
+        if (allowTargetRebound && !reboundFromEngineSim) {
           try {
             const livePhy = getLivePhysicsOverrides();
             const targetVertAngle = resolveCueElevation(state);
@@ -7234,6 +11703,13 @@
                   terminal: sim.terminal,
                 };
               } else if (sim) {
+                // 目标球力度不足，还没碰到第一库就停了：绿线终点直接取真实停点。
+                const stopBeforeRail = sim.restPoint || sim.terminal;
+                if (stopBeforeRail &&
+                    Number.isFinite(stopBeforeRail.x) && Number.isFinite(stopBeforeRail.y)) {
+                  objectEnd = { x: stopBeforeRail.x, y: stopBeforeRail.y };
+                  targetReboundDebug.reason = 'stopped-before-rail';
+                }
                 targetReboundMeta = {
                   model: sim.model,
                   power: initialPower,
@@ -7257,57 +11733,36 @@
       }
     }
 
-    // 基础几何/原生Worker路径兜底
-    let verts = [targetBall.pos, objectEnd];
-    if (tp && tp.length >= 2) {
-      verts = tp.slice();
-      if (!pocket && objectEnd) {
-        verts[verts.length - 1] = objectEnd;
+    // 记录绿线原几何终点（袋口/第一库/阻挡球），供停点截断与力度判定使用
+    const intendedObjectEnd = objectEnd
+      ? { x: objectEnd.x, y: objectEnd.y }
+      : null;
+
+
+
+    // 本杆所有因碰撞获得运动的球（橙色）：排除首杆目标球，绿色瞄准线已展示它的运动；
+    // 母球在引擎采集阶段已排除，由白色瞄准/落位线负责。
+    if (CONFIG.showHitBallTrajectory && engine && engine.hit && !engine.stale &&
+        Array.isArray(engine.movedBallPaths) && engine.movedBallPaths.length) {
+      const hitList = [];
+      const maxCfg = Number(CONFIG.hitBallMaxCount);
+      const maxHitBalls = Number.isFinite(maxCfg) && maxCfg > 0
+        ? Math.min(maxCfg, 24)
+        : 24;
+      for (const hb of engine.movedBallPaths) {
+        if (!hb || hb.id == null || !Array.isArray(hb.path)) continue;
+        if (String(hb.id) === String(targetBall.id)) continue;
+        const path = hb.path
+          .filter((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y))
+          .map((p) => ({ x: p.x, y: p.y }));
+        if (path.length < 2) continue;
+        const matchedObj = objects.find((b) => b && String(b.id) === String(hb.id));
+        const ballKind = hb.kind || (matchedObj && matchedObj.kind) || null;
+        hitList.push({ id: hb.id, kind: ballKind, potted: Boolean(hb.potted), color: resolveHitBallColor(ballKind, hitList.length), path });
+        if (hitList.length >= maxHitBalls) break;
       }
+      if (hitList.length) result.hitBallTrajectories = hitList;
     }
-
-    // 官方物理引擎无头微模拟器推演 (模块 68 真实复算，未出杆/拉杆力度为0时不启动走位推演)
-    const vertAngle = resolveCueElevation(state);
-    let engine = null;
-    if (CONFIG.engineSimEnabled && effPower > 0) {
-      const engineKey = [
-        Math.round(effPower * 10),
-        Math.round(tip.x * 100),
-        Math.round(tip.y * 100),
-        Math.round(d.x * 1000),
-        Math.round(d.y * 1000),
-        Math.round(cue.pos.x),
-        Math.round(cue.pos.y),
-        vertAngle,
-        (state.table && state.table.tableBoundaryId) || '',
-        allBalls.map((b) => `${b.id}:${Math.round(b.pos.x)}:${Math.round(b.pos.y)}`).join(','),
-      ].join('|');
-
-      const aimAngle = Math.atan2(d.y, d.x);
-      const simContext = {
-        targetBallId: targetBall.id,
-        cuePos: { x: cue.pos.x, y: cue.pos.y },
-        contactPos: { x: G.x, y: G.y },
-        aimAngle,
-      };
-
-      // v1.9.17：内核就绪时优先走同步影子仿真 runShadow()，当帧直出同源真实路径，不再滞后退回粗糙解析线
-      engine = engineSim.runShadow(engineKey, () => engineSim.buildPayload(state, {
-        direction: d,
-        power: effPower,
-        tip,
-        verticalAngle: vertAngle,
-      }), simContext);
-    }
-    result.engineSim = engine;
-
-    // 官方引擎命中目标必须与几何瞄准目标一致，否则 targetPath 属于另一颗球，
-    // 不能拿来当本杆目标球的停点/反弹线。
-    const engineTargetMatches = Boolean(
-      engine && engine.hit &&
-      engine.targetId != null &&
-      String(engine.targetId) === String(targetBall.id)
-    );
 
     // 【精度优先】官方引擎的 targetPath 是目标球碰后到真实停点的完整逐帧轨迹。
     // 用它的总长度作为目标球行程预算，直接复用官方碰后速度、滑-滚转换与库边/球体
@@ -7320,6 +11775,50 @@
         targetTravelBudgetMm = engineTravelMm;
       }
     }
+
+    // 【绿色瞄准线停点】绿色瞄准线终点 = 目标球在当前力度下的真实停点。
+    // 力度不足以走到原几何终点（袋口/第一库/阻挡球）时，把终点截到可达停点。
+    // 优先使用官方引擎同源 targetPath 总行程；引擎未就绪/过期时回退经验预算。
+    let greenStopLimited = false;
+    let greenReachMm = null;
+    const greenIntendedDistMm = intendedObjectEnd
+      ? V.dist(targetBall.pos, intendedObjectEnd)
+      : 0;
+    if (effPower > 2 && intendedObjectEnd && greenIntendedDistMm > 0) {
+      const engineFresh = Boolean(
+        engineTargetMatches && !engine.stale &&
+        Array.isArray(engine.targetPath) && engine.targetPath.length >= 2
+      );
+      if (engineFresh) {
+        const engineReach = polylineLength(engine.targetPath);
+        if (Number.isFinite(engineReach) && engineReach > 0) greenReachMm = engineReach;
+      }
+      if (!Number.isFinite(greenReachMm) || greenReachMm <= 0) {
+        greenReachMm = computeTargetTravelBudgetMm(
+          effPower,
+          tip,
+          vertAngle,
+          V.dist(cue.pos, G),
+          clamp(V.dot(d, n), 0.08, 1)
+        );
+      }
+      // 引擎明确已进袋，或本地微模拟已经确认目标球碰到第一库时，不截断。
+      const enginePotted = Boolean(engineFresh && engine && engine.potted);
+      const targetReachedRail = Array.isArray(reboundSegments) && reboundSegments.length > 0;
+      if (!enginePotted && !targetReachedRail &&
+          Number.isFinite(greenReachMm) && greenReachMm > 0 &&
+          greenReachMm + 6 < greenIntendedDistMm) {
+        const reach = Math.min(greenReachMm, greenIntendedDistMm);
+        objectEnd = V.add(targetBall.pos, V.scale(n, reach));
+        greenStopLimited = true;
+      }
+    }
+    targetReboundDebug.greenReachMm = Number.isFinite(greenReachMm) ? Math.round(greenReachMm) : null;
+    targetReboundDebug.greenIntendedDistMm = Math.round(greenIntendedDistMm);
+    targetReboundDebug.greenStopLimited = greenStopLimited;
+
+    // v1.9.32：绿线始终保持笔直的几何射线 [targetBall.pos, objectEnd]，不被延迟缓存覆盖
+    const verts = [targetBall.pos, objectEnd];
 
     if (engine) {
       if (engine.hit === false) {
@@ -7335,64 +11834,6 @@
         }
         if (engine.cuePotted) {
           result.cuePottedWarning = true;
-        }
-      }
-    }
-
-    // 【目标球反弹线借鉴母球落位预测】官方 targetPath 与母球 cuePath 同源，
-    // 都是 simulateShot() 的真实逐帧物理结果。直接截取第一库之后的轨迹作为蓝线，
-    // 形状、库边衰减与最终停点全部来自官方引擎，不再依赖本地经验预算截断。
-    let reboundFromEngineSim = false;
-    if (engineTargetMatches && !engine.stale &&
-        targetReboundDebug.reason === 'rail' &&
-        Array.isArray(engine.targetPath) && engine.targetPath.length >= 2) {
-      let engineReboundPts = null;
-      if (Array.isArray(engine.targetPathAfterRail) && engine.targetPathAfterRail.length >= 1) {
-        engineReboundPts = [{ x: objectEnd.x, y: objectEnd.y }];
-        for (const p of engine.targetPathAfterRail) {
-          if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
-          const last = engineReboundPts[engineReboundPts.length - 1];
-          if (last && Math.hypot(p.x - last.x, p.y - last.y) < 0.5) continue;
-          engineReboundPts.push({ x: p.x, y: p.y });
-        }
-        if (engineReboundPts.length < 2) engineReboundPts = null;
-      }
-      if (!engineReboundPts) {
-        engineReboundPts = sliceEngineReboundPath(engine.targetPath, objectEnd);
-      }
-      if (engineReboundPts && engineReboundPts.length >= 2) {
-        const sampledRebound = samplePolylineByDistance(
-          engineReboundPts,
-          CONFIG.targetReboundSampleStepMm || 50
-        );
-        const engineReboundSegments = [];
-        for (let i = 0; i < sampledRebound.length - 1; i++) {
-          engineReboundSegments.push({
-            from: { x: sampledRebound[i].x, y: sampledRebound[i].y },
-            to: { x: sampledRebound[i + 1].x, y: sampledRebound[i + 1].y },
-            axis: null,
-          });
-        }
-        if (engineReboundSegments.length) {
-          reboundSegments = engineReboundSegments;
-          reboundDisplaySegments = engineReboundSegments;
-          reboundRestPoint = engineReboundPts[engineReboundPts.length - 1];
-          reboundRestExact = true;
-          reboundStopReason = 'engineSim';
-          reboundFromEngineSim = true;
-          targetReboundMeta = {
-            model: 'engineSim-target-path',
-            power: effPower,
-            cutAngleDeg,
-            engineTravelMm: polylineLength(engine.targetPath),
-            displayLengthMm: polylineLength(engineReboundPts),
-            bounces: detectJunctions(engineReboundPts).length,
-            restPoint: reboundRestPoint,
-            restExact: true,
-            stopReason: 'engineSim',
-            hitPocket: Boolean(engine.potted),
-            terminal: reboundRestPoint,
-          };
         }
       }
     }
@@ -7431,11 +11872,20 @@
         cuePostMethod = 'algo';
       }
       if (cuePostPath && cuePostPath.length >= 2) {
+        // v1.9.32：将二次碰球尾段直接合并进主路径，整条母球落位预测线保持统一全白
+        if (cuePostTail && cuePostTail.length >= 2) {
+          for (const q of cuePostTail) {
+            const prev = cuePostPath[cuePostPath.length - 1];
+            if (!prev || Math.hypot(q.x - prev.x, q.y - prev.y) > 0.5) {
+              cuePostPath.push({ x: q.x, y: q.y });
+            }
+          }
+        }
         result.cuePostTrajectory = cuePostPath;
-        if (cuePostTail) result.cuePostTailTrajectory = cuePostTail;
+        result.cuePostTailTrajectory = null;
         const trueRest = (engine && engine.cueEnd && !engine.cuePotted)
           ? { x: engine.cueEnd.x, y: engine.cueEnd.y }
-          : (cuePostTail ? cuePostTail[cuePostTail.length - 1] : cuePostPath[cuePostPath.length - 1]);
+          : cuePostPath[cuePostPath.length - 1];
         result.cueRestPos = trueRest;
         result.cuePostMethod = cuePostMethod;
       }
@@ -7546,6 +11996,12 @@
       pocket,
       objectPath: verts,
       objectEnd: (verts && verts.length >= 2) ? verts[verts.length - 1] : objectEnd,
+      // 本杆绿线是否因力度不足被截到目标球真实停点
+      objectStopLimited: greenStopLimited,
+      objectReachMm: Number.isFinite(greenReachMm) ? Math.round(greenReachMm) : null,
+      intendedObjectEnd: intendedObjectEnd
+        ? { x: intendedObjectEnd.x, y: intendedObjectEnd.y }
+        : null,
       reboundSegments,
       // v1.9.14：目标球蓝线使用“第一库后到真实停点”的完整折线；
       // v1.9.15：再按当前力度的行程预算截断，长度随力度实时伸缩，终点即该力度下的停点。
@@ -7564,7 +12020,10 @@
       reboundBudgetMm,
       reboundBudgetTrimmedMm,
       reboundBudgetLimited,
-      pathLengthMm: polylineLength(verts),
+      // pathLengthMm 必须保持“意图距离”（到袋口/库边），不能使用截断后的绿线长度，
+      // 否则 attachShotPowerMetrics 的力度不足判定与推荐力度会失效。
+      intendedPathLengthMm: Math.round(greenIntendedDistMm),
+      pathLengthMm: greenIntendedDistMm > 0 ? greenIntendedDistMm : polylineLength(verts),
       source: (engine && engine.hit) ? 'engineSim' : (physics ? 'engine' : 'geometry'),
       cushionHug: pocket?.cushionHug || checkCushionHug(targetBall.pos, tableBoundsObj),
     };
@@ -7608,14 +12067,6 @@
       const targetPathLen = Number(geomPred.target.pathLengthMm) ||
         (geomPred.target.pocket ? V.dist(geomPred.target.ball.pos, geomPred.target.pocket.enterPoint || geomPred.target.pocket.opening) : 0);
 
-      if (power > 2 && targetPathLen > 0) {
-        // 当实际可达距离不足以到达袋口并具备 150mm 扎实落袋余量时，判定为力度不足；
-        // 该状态只用于 HUD 文案，不影响绿色瞄准线线型。
-        if (actualReachMm < targetPathLen + 150) {
-          insufficientPower = true;
-        }
-      }
-
       if (CONFIG.showRecPower) {
         recPower = calculateRecommendedPower(
           geomPred.cue,
@@ -7632,6 +12083,16 @@
           recPower = clamp(recPower, 22, 32);
         } else if (ch && (ch.isNear || ch.isJawClipping)) {
           recPower = clamp(recPower, 22, 38);
+        }
+      }
+
+      const enginePotted = Boolean(engineMatches && engine.potted);
+      if (power > 2 && targetPathLen > 0 && !enginePotted) {
+        // 引擎已确认进袋时 targetPath 在袋口终止，长度天然≈targetPathLen，绝不可误判为力度不足；
+        // 且当前力度已明显高于推荐力度时也不再误报。
+        const clearlyEnoughPower = recPower != null && power >= recPower + 10;
+        if (!clearlyEnoughPower && actualReachMm < targetPathLen + 150) {
+          insufficientPower = true;
         }
       }
     }
@@ -7780,92 +12241,6 @@
       return null;
     },
 
-    computeClothProjector(refPos) {
-      const rect = this.canvas ? this.canvas.getBoundingClientRect() : null;
-      const winW = rect ? rect.width : window.innerWidth;
-      const winH = rect ? rect.height : window.innerHeight;
-      const cx = rect ? (rect.left + winW * 0.5) : (winW * 0.5);
-      const cy = rect ? (rect.top + winH * 0.5) : (winH * 0.5);
-
-      const ref = refPos && Number.isFinite(refPos.x) && Number.isFinite(refPos.y)
-        ? { x: refPos.x, y: refPos.y }
-        : { x: 0, y: 0 };
-
-      const span = 350;
-      const localPts = [
-        { x: -span, y: -span },
-        { x: span, y: -span },
-        { x: span, y: span },
-        { x: -span, y: span },
-      ];
-      const worldPts = localPts.map((lp) => ({ x: ref.x + lp.x, y: ref.y + lp.y }));
-      const sPts = worldPts.map((wp) => this.toScreen(wp));
-      if (sPts.some((s) => !s || !Number.isFinite(s.x) || !Number.isFinite(s.y))) {
-        return null;
-      }
-
-      const H = computeHomography(localPts, sPts);
-      if (!H) return null;
-
-      const a1 = H[0] - cx * H[6];
-      const b1 = H[3] - cy * H[6];
-      const c1 = H[6];
-
-      const a2 = H[1] - cx * H[7];
-      const b2 = H[4] - cy * H[7];
-      const c2 = H[7];
-
-      const m1 = -(a1 * a2 + b1 * b2);
-      const d1 = c1 * c2;
-      const m2 = 0.5 * ((a1 * a1 + b1 * b1) - (a2 * a2 + b2 * b2));
-      const d2 = 0.5 * (c2 * c2 - c1 * c1);
-      const denom = d1 * d1 + d2 * d2;
-
-      const defaultF = Math.max(600, winW * 0.92);
-      let f = defaultF;
-      if (denom > 1e-13) {
-        const f2 = (m1 * d1 + m2 * d2) / denom;
-        if (f2 > 0) {
-          const minF = Math.max(250, winW * 0.35);
-          const maxF = Math.max(2000, winW * 4.0);
-          f = clamp(Math.sqrt(f2), minF, maxF);
-        }
-      }
-
-      const u1 = [a1 / f, b1 / f, c1];
-      const u2 = [a2 / f, b2 / f, c2];
-      const l1 = Math.hypot(u1[0], u1[1], u1[2]);
-      const l2 = Math.hypot(u2[0], u2[1], u2[2]);
-      if (l1 < 1e-9 || l2 < 1e-9) return null;
-
-      const lambda = (l1 + l2) * 0.5;
-      const r1 = [u1[0] / l1, u1[1] / l1, u1[2] / l1];
-      const dot12 = u2[0] * r1[0] + u2[1] * r1[1] + u2[2] * r1[2];
-      const r2Raw = [u2[0] - dot12 * r1[0], u2[1] - dot12 * r1[1], u2[2] - dot12 * r1[2]];
-      const l2Ortho = Math.hypot(r2Raw[0], r2Raw[1], r2Raw[2]) || 1;
-      const r2 = [r2Raw[0] / l2Ortho, r2Raw[1] / l2Ortho, r2Raw[2] / l2Ortho];
-
-      const r3 = [
-        r1[1] * r2[2] - r1[2] * r2[1],
-        r1[2] * r2[0] - r1[0] * r2[2],
-        r1[0] * r2[1] - r1[1] * r2[0],
-      ];
-
-      const s = lambda * BALL_RADIUS_MM;
-      const dX = f * s * r3[0];
-      const dY = f * s * r3[1];
-      const dZ = s * r3[2];
-
-      return {
-        ref,
-        H,
-        cx,
-        cy,
-        dX,
-        dY,
-        dZ,
-      };
-    },
 
     toClothScreen(p, refPos) {
       if (!CONFIG.flatOnCloth) return this.toScreen(p);
@@ -8153,6 +12528,11 @@
         cuePath,
         cueTail,
         restPos,
+        targetId: res.targetId,
+        targetPath: res.targetPath,
+        targetPathAfterRail: res.targetPathAfterRail,
+        movedBallPaths: Array.isArray(res.movedBallPaths) ? res.movedBallPaths : [],
+        potted: Boolean(res.potted),
         fromLive: Boolean(res.fromLive),
       };
     } catch (err) {
@@ -8318,6 +12698,15 @@
         : null,
       cuePostTrajectory: snapshotPoints(pred.cuePostTrajectory),
       cuePostTailTrajectory: snapshotPoints(pred.cuePostTailTrajectory),
+      hitBallTrajectories: Array.isArray(pred.hitBallTrajectories)
+        ? pred.hitBallTrajectories.map((hb, idx) => (hb ? {
+          id: hb.id,
+          kind: hb.kind || null,
+          potted: Boolean(hb.potted),
+          color: hb.color || resolveHitBallColor(hb.kind, idx),
+          path: snapshotPoints(hb.path),
+        } : null)).filter(Boolean)
+        : [],
       cueRestPos: snapshotPoint(pred.cueRestPos),
       cuePostMethod: pred.cuePostMethod || null,
       noTargetEnd: snapshotPoint(pred.noTargetEnd),
@@ -8526,29 +12915,58 @@
   /* ================================================================== */
 
   let _cueLineCompleted = false;
+  let _cueLineMaxTravel = 0;
+  let _cueCushionCompleted = false;
+  let _cueCushionEngaged = false;
+  let _cueCushionMaxTravel = 0;
   let _targetLineCompleted = false;
   let _targetMaxTravel = 0;
   let _targetReboundCompleted = false;
   let _targetReboundEngaged = false;
   let _targetReboundMaxTravel = 0;
-  let _cueCushionCompleted = false;
-  let _cueCushionEngaged = false;
-  let _cueCushionMaxTravel = 0;
   let _cuePostCompleted = false;
   let _cuePostEngaged = false;
   let _cuePostMaxTravel = 0;
   let _lastCueCushionPred = null;
   let _trackedTargetBallId = null;
   let _trackedTargetPos = null;
+  // 被母球二次撞击的球：按球 ID 隔离的动态擦除状态
+  const _hitBallMotionStates = new Map();
 
   function resetCueMotionState() {
     _cueLineCompleted = false;
+    _cueLineMaxTravel = 0;
     _cueCushionCompleted = false;
     _cueCushionEngaged = false;
     _cueCushionMaxTravel = 0;
     _cuePostCompleted = false;
     _cuePostEngaged = false;
     _cuePostMaxTravel = 0;
+  }
+
+  // 按单调累计行程从原冻结折线中截取剩余段：严格落在原轨迹上，已擦除部分永不回退重现
+  function slicePolylineAtTravel(points, travelMm) {
+    if (!Array.isArray(points) || points.length < 2) return null;
+    const dist = Math.max(0, Number(travelMm) || 0);
+    if (dist <= 0.5) return points;
+    let acc = 0;
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i];
+      const b = points[i + 1];
+      const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+      if (segLen < 1e-4) continue;
+      if (acc + segLen > dist + 0.5) {
+        const t = clamp((dist - acc) / segLen, 0, 1);
+        const startPt = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+        const out = [startPt];
+        for (let k = i + 1; k < points.length; k++) {
+          out.push({ x: points[k].x, y: points[k].y });
+        }
+        return out.length >= 2 ? out : null;
+      }
+      acc += segLen;
+    }
+    return null;
   }
 
   function resetTargetMotionState() {
@@ -8559,6 +12977,7 @@
     _targetReboundMaxTravel = 0;
     _trackedTargetBallId = null;
     _trackedTargetPos = null;
+    _hitBallMotionStates.clear();
   }
 
   function extractBallPos(b) {
@@ -8601,62 +13020,53 @@
       return null;
     }
 
-    // 若母球尚未明显移动 (t <= 5mm)，画全长线段并显示假想球
-    if (t <= 5) {
-      return { start: cueStart, end: contactEnd, showGhost: true };
-    }
-
-    // 若母球已经到达或撞击目标球 (t >= totalLen - (BALL_RADIUS_MM || 26.25))，白色线与假想球彻底消失
-    if (t >= totalLen - (BALL_RADIUS_MM || 26.25)) {
+    // 单调前进锁：母球反弹/倒退时绝不让已擦除的白线重新长出
+    if (t > _cueLineMaxTravel) _cueLineMaxTravel = t;
+    if (_cueLineMaxTravel > 40 && t < _cueLineMaxTravel - 15) {
       _cueLineCompleted = true;
       return null;
     }
 
-    // 母球向前运动中：起点移至母球当前实时位置，假想球在撞击前依然显示
+    if (_cueLineMaxTravel <= 5) {
+      return { start: cueStart, end: contactEnd, showGhost: true };
+    }
+
+    // 若母球已经到达或撞击目标球 (t >= totalLen - (BALL_RADIUS_MM || 26.25))，白色线与假想球彻底消失
+    if (_cueLineMaxTravel >= totalLen - (BALL_RADIUS_MM || 26.25)) {
+      _cueLineCompleted = true;
+      return null;
+    }
+
+    // 方案 A：起点锁定在原瞄准线的单调正交投影点，绝不从球心拉出连线
     return {
-      start: { x: liveCuePos.x, y: liveCuePos.y },
+      start: { x: cueStart.x + ux * _cueLineMaxTravel, y: cueStart.y + uy * _cueLineMaxTravel },
       end: contactEnd,
       showGhost: true
     };
   }
 
   /**
-   * 母球吃库反弹折线动态擦除：
-   * 路径起点为第一库接触点。母球到达第一库前保持全段；
-   * 过第一库后，折线起点跟随母球实时位置向后吞噬；
-   * 母球接近第二库终点或偏离路径过大时终结。
+   * 母球吃库反弹蓝线（#86cfff）原地投影点单向实时擦除：
+   * 到达第一库前保持全长冻结；过第一库后沿原冻结路径投影点单向擦除，擦完永久消失。
    */
   function trimCueCushionPathFromLive(originalPath, liveCuePos) {
     if (!Array.isArray(originalPath) || originalPath.length < 2) return null;
     if (_cueCushionCompleted) return null;
+    if (!liveCuePos) return originalPath;
 
     const startPt = originalPath[0];
     const endPt = originalPath[originalPath.length - 1];
 
-    if (!liveCuePos) return originalPath;
-
-    // 关键：折线起点在第一库接触点，路径本身会横穿台面，母球在出杆初始
-    // 位置可能恰好投影到中段。未到达第一库前绝不能按投影裁剪，否则会一杆出
-    // 手就被误判成「已经走完大半」，表现就是蓝线瞬间消失。
     if (!_cueCushionEngaged) {
-      // 白色瞄准线已经走完，说明母球已到达第一库接触点；即使实际接触点
-      // 与预测点有少量偏差，也直接进入反弹擦除阶段。
-      if (_cueLineCompleted) {
-        _cueCushionEngaged = true;
-        _cueCushionMaxTravel = 0;
-      } else {
-        const distToStart = Math.hypot(liveCuePos.x - startPt.x, liveCuePos.y - startPt.y);
-        if (distToStart > 35) return originalPath;
-        _cueCushionEngaged = true;
-        _cueCushionMaxTravel = 0;
-      }
+      const distToStart = Math.hypot(liveCuePos.x - startPt.x, liveCuePos.y - startPt.y);
+      if (distToStart > 35 && !_cueLineCompleted) return originalPath;
+      _cueCushionEngaged = true;
+      _cueCushionMaxTravel = 0;
     }
 
-    let bestSegmentIdx = -1;
     let bestDistSq = Infinity;
     let accumulatedLen = 0;
     let projTravel = 0;
-    let totalLen = 0;
 
     for (let i = 0; i < originalPath.length - 1; i++) {
       const p1 = originalPath[i];
@@ -8674,55 +13084,34 @@
 
       if (dSq < bestDistSq) {
         bestDistSq = dSq;
-        bestSegmentIdx = i;
         projTravel = accumulatedLen + t * segLen;
       }
       accumulatedLen += segLen;
     }
-    totalLen = accumulatedLen;
 
-    if (projTravel > _cueCushionMaxTravel) {
-      _cueCushionMaxTravel = projTravel;
-    }
+    if (projTravel > _cueCushionMaxTravel) _cueCushionMaxTravel = projTravel;
 
-    // 异常折返：母球沿折线大幅倒退，直接终结，避免残线重新出现。
-    if (_cueCushionMaxTravel > 120 && projTravel < _cueCushionMaxTravel - 15) {
+    if (Math.hypot(liveCuePos.x - endPt.x, liveCuePos.y - endPt.y) <= 6 ||
+        accumulatedLen - _cueCushionMaxTravel <= 6) {
       _cueCushionCompleted = true;
       return null;
     }
 
-    // 母球还在飞向第一库：投影会钳制在路径起点，保持完整两库折线。
-    if (projTravel <= 5) return originalPath;
-
-    // 过第一库后明显偏离预测反弹路径（例如撞到中途球或被实际物理修正）。
-    if (bestDistSq > 70 * 70 && projTravel > 20) {
+    if (bestDistSq > 70 * 70 && _cueCushionMaxTravel > 20) {
       _cueCushionCompleted = true;
       return null;
     }
 
-    if (bestSegmentIdx < 0) {
-      _cueCushionCompleted = true;
-      return null;
-    }
-
-    // 母球已经走到第二库终点附近：整条折线吃完，不再留下残段。
-    if (Math.hypot(liveCuePos.x - endPt.x, liveCuePos.y - endPt.y) <= 30 ||
-        totalLen - projTravel <= 20) {
-      _cueCushionCompleted = true;
-      return null;
-    }
-
-    // 从母球实时位置开始保留尚未走过的折线，形成白线/绿线同款单向吞噬。
-    const trimmed = [{ x: liveCuePos.x, y: liveCuePos.y }];
-    for (let i = bestSegmentIdx + 1; i < originalPath.length; i++) {
-      trimmed.push({ x: originalPath[i].x, y: originalPath[i].y });
-    }
-    return trimmed.length >= 2 ? trimmed : null;
+    if (_cueCushionMaxTravel <= 5) return originalPath;
+    const trimmed = slicePolylineAtTravel(originalPath, _cueCushionMaxTravel);
+    if (!trimmed) _cueCushionCompleted = true;
+    return trimmed;
   }
+
 
   /**
    * 母球落位预测线（碰后白线）动态擦除：
-   * 母球尚未碰球/远离预测路径时保持全长；
+   * 母球尚未碰球/远离预测路径起点时保持全长；
    * 进入预测路径后起点跟随母球实时位置，已走过的后方路径被擦除；
    * 母球到达路径终点或明显偏离预测路径时整条彻底消失。
    */
@@ -8736,14 +13125,15 @@
 
     if (!_cuePostEngaged) {
       const distToStart = Math.hypot(liveCuePos.x - startPt.x, liveCuePos.y - startPt.y);
-      // 已碰球（目标准确移动）或母球已接近路径起点，进入擦除阶段
-      if (distToStart > 35 && !impacted) return originalPath;
+      // 已碰球（目标球开始移动）或白色瞄准线已走完/母球已接近路径起点，进入擦除阶段
+      if (distToStart > 35 && !impacted && !_cueLineCompleted) return originalPath;
       _cuePostEngaged = true;
-      _cuePostMaxTravel = 0;
     }
 
     let bestSegmentIdx = -1;
     let bestDistSq = Infinity;
+    let bestProjX = startPt.x;
+    let bestProjY = startPt.y;
     let accumulatedLen = 0;
     let projTravel = 0;
 
@@ -8764,36 +13154,36 @@
       if (dSq < bestDistSq) {
         bestDistSq = dSq;
         bestSegmentIdx = i;
+        bestProjX = projX;
+        bestProjY = projY;
         projTravel = accumulatedLen + t * segLen;
       }
       accumulatedLen += segLen;
     }
 
-    if (projTravel > _cuePostMaxTravel) _cuePostMaxTravel = projTravel;
-
-    // 母球到达（或越过）预测路径终点：整条消失
-    if (Math.hypot(liveCuePos.x - endPt.x, liveCuePos.y - endPt.y) <= 30 ||
-        accumulatedLen - projTravel <= 20) {
-      _cuePostCompleted = true;
-      return null;
-    }
-
     if (bestSegmentIdx < 0) return originalPath;
 
-    // 明显偏离预测路径：直接终结，避免残线
-    if (bestDistSq > 70 * 70 && projTravel > 20) {
+    if (projTravel > _cuePostMaxTravel) _cuePostMaxTravel = projTravel;
+
+    // 母球真正到达预测路径终点才整条消失。
+    if (Math.hypot(liveCuePos.x - endPt.x, liveCuePos.y - endPt.y) <= 6 ||
+        accumulatedLen - _cuePostMaxTravel <= 6) {
       _cuePostCompleted = true;
       return null;
     }
 
-    if (projTravel <= 5) return originalPath;
-
-    // 从母球实时位置开始保留尚未走过的路径，形成与绿色瞄准线一致的单向吞噬
-    const trimmed = [{ x: liveCuePos.x, y: liveCuePos.y }];
-    for (let i = bestSegmentIdx + 1; i < originalPath.length; i++) {
-      trimmed.push({ x: originalPath[i].x, y: originalPath[i].y });
+    // 明显偏离预测路径：直接终结，避免残线
+    if (bestDistSq > 70 * 70 && _cuePostMaxTravel > 20) {
+      _cuePostCompleted = true;
+      return null;
     }
-    return trimmed.length >= 2 ? trimmed : null;
+
+    if (_cuePostMaxTravel <= 5) return originalPath;
+
+    // 方案 A + 单调前进锁：严格沿原冻结轨迹单向擦除，绝不回退重现
+    const trimmed = slicePolylineAtTravel(originalPath, _cuePostMaxTravel);
+    if (!trimmed) _cuePostCompleted = true;
+    return trimmed;
   }
 
   /**
@@ -8825,18 +13215,18 @@
     const startPt = path[0];
     const endPt = path[path.length - 1];
 
-    // 目标球还没走到第一库接触点时，反弹折线保持完整；这与母球白色落位线
-    // 在到达第一库前不被提前裁剪的处理一致。
+    // 目标球到达第一库前保持完整；高速撞库跨帧时通过 60mm 门控或 _targetLineCompleted 兜底触发，避免跳过擦除
     if (!_targetReboundEngaged) {
       const distToStart = Math.hypot(liveTargetPos.x - startPt.x, liveTargetPos.y - startPt.y);
-      if (distToStart > 35) return path;
+      if (distToStart > 60 && !_targetLineCompleted) return path;
       _targetReboundEngaged = true;
       _targetReboundMaxTravel = 0;
     }
 
     let bestSegmentIdx = -1;
-    let bestT = 0;
     let bestDistSq = Infinity;
+    let bestProjX = startPt.x;
+    let bestProjY = startPt.y;
     let accumulatedLen = 0;
     let projTravel = 0;
 
@@ -8857,7 +13247,8 @@
       if (dSq < bestDistSq) {
         bestDistSq = dSq;
         bestSegmentIdx = i;
-        bestT = t;
+        bestProjX = projX;
+        bestProjY = projY;
         projTravel = accumulatedLen + t * segLen;
       }
       accumulatedLen += segLen;
@@ -8867,32 +13258,29 @@
       _targetReboundMaxTravel = projTravel;
     }
 
-    // 目标球与预测反弹线存在少量横向偏差时，不再提前判定完成。
-    // 实际目标球受库边摩擦/旋转影响，轨迹不会与几何预测完全重合；
-    // 之前在这里直接 completed，会导致蓝线还没走到终点就消失。
-    // 仅保留“目标球落袋”和“真正到达路径终点”两种完成条件。
-
     if (bestSegmentIdx < 0) {
       return path;
     }
 
-    // 目标球已到反弹路径终点（下一库/袋口）。阈值收紧到 6mm，
-    // 避免球离终点还有一个球半径时就提前清空折线。
-    const distToEnd = Math.hypot(liveTargetPos.x - endPt.x, liveTargetPos.y - endPt.y);
-    if (distToEnd <= 6 || accumulatedLen - projTravel <= 6) {
+    // 明显偏离预测反弹路径：直接终结，避免半截蓝线僵在台面
+    if (bestDistSq > 80 * 80 && _targetReboundMaxTravel > 25) {
       _targetReboundCompleted = true;
       return null;
     }
 
-    if (projTravel <= 5) return path;
-
-    // 从目标球实时位置开始，保留尚未走过的反弹路径，形成与母球白色落位线
-    // 同款的单向吞噬擦除。
-    const trimmed = [{ x: liveTargetPos.x, y: liveTargetPos.y }];
-    for (let i = bestSegmentIdx + 1; i < path.length; i++) {
-      trimmed.push({ x: path[i].x, y: path[i].y });
+    // 目标球已到反弹路径终点（下一库/袋口）。
+    const distToEnd = Math.hypot(liveTargetPos.x - endPt.x, liveTargetPos.y - endPt.y);
+    if (distToEnd <= 6 || accumulatedLen - _targetReboundMaxTravel <= 6) {
+      _targetReboundCompleted = true;
+      return null;
     }
-    return trimmed.length >= 2 ? trimmed : null;
+
+    if (_targetReboundMaxTravel <= 5) return path;
+
+    // 方案 A + 单调前进锁：严格沿原冻结轨迹单向擦除，绝不回退重现
+    const trimmed = slicePolylineAtTravel(path, _targetReboundMaxTravel);
+    if (!trimmed) _targetReboundCompleted = true;
+    return trimmed;
   }
 
   /**
@@ -8933,8 +13321,9 @@
 
     // 在折线中寻找目标球当前的投影点与沿线累加位移
     let bestSegmentIdx = -1;
-    let bestT = 0;
     let bestDistSq = Infinity;
+    let bestProjX = startPt.x;
+    let bestProjY = startPt.y;
     let accumulatedLen = 0;
     let projTravel = 0;
 
@@ -8955,7 +13344,8 @@
       if (dSq < bestDistSq) {
         bestDistSq = dSq;
         bestSegmentIdx = i;
-        bestT = t;
+        bestProjX = projX;
+        bestProjY = projY;
         projTravel = accumulatedLen + t * segLen;
       }
       accumulatedLen += segLen;
@@ -8979,7 +13369,7 @@
     }
 
     // 4. 只有目标球真正走到路径尽头（剩余距离 <= 1.5mm）才结束。
-    if (accumulatedLen - projTravel <= 1.5) {
+    if (accumulatedLen - _targetMaxTravel <= 1.5) {
       _targetLineCompleted = true;
       return null;
     }
@@ -8989,12 +13379,88 @@
       return null;
     }
 
-    // 构建裁剪后的路径：首点使用实时目标球位置，后续保留未走过的路径节点
-    const trimmed = [{ x: liveTargetPos.x, y: liveTargetPos.y }];
-    for (let i = bestSegmentIdx + 1; i < originalPath.length; i++) {
-      trimmed.push(originalPath[i]);
+    // 方案 A + 单调前进锁：严格沿原绿色冻结轨迹单向擦除，绝不回退重现
+    const trimmed = slicePolylineAtTravel(originalPath, _targetMaxTravel);
+    if (!trimmed) _targetLineCompleted = true;
+    return trimmed;
+  }
+
+  /**
+   * 被母球二次撞击的球：橙色轨迹随该球实时位置单向擦除。
+   * 每颗球使用独立状态，避免多球同屏时互相污染完成标记。
+   */
+  function trimHitBallPathFromLive(originalPath, liveBallPos, isPotted, ballId) {
+    if (!Array.isArray(originalPath) || originalPath.length < 2) return null;
+    const key = ballId != null ? String(ballId) : '__unknown__';
+    let st = _hitBallMotionStates.get(key);
+    if (!st) {
+      st = { completed: false, maxTravel: 0 };
+      _hitBallMotionStates.set(key, st);
     }
-    return trimmed.length >= 2 ? trimmed : null;
+    if (st.completed || isPotted) {
+      st.completed = true;
+      return null;
+    }
+    if (!liveBallPos) return originalPath;
+
+    const startPt = originalPath[0];
+    const endPt = originalPath[originalPath.length - 1];
+    const movedDist = Math.hypot(liveBallPos.x - startPt.x, liveBallPos.y - startPt.y);
+    if (movedDist <= 6) return originalPath;
+
+    let bestSegmentIdx = -1;
+    let bestDistSq = Infinity;
+    let bestProjX = startPt.x;
+    let bestProjY = startPt.y;
+    let accumulatedLen = 0;
+    let projTravel = 0;
+
+    for (let i = 0; i < originalPath.length - 1; i++) {
+      const p1 = originalPath[i];
+      const p2 = originalPath[i + 1];
+      const segDx = p2.x - p1.x;
+      const segDy = p2.y - p1.y;
+      const segLen = Math.hypot(segDx, segDy);
+      if (segLen < 1e-4) continue;
+
+      let t = ((liveBallPos.x - p1.x) * segDx + (liveBallPos.y - p1.y) * segDy) / (segLen * segLen);
+      t = clamp(t, 0, 1);
+      const projX = p1.x + t * segDx;
+      const projY = p1.y + t * segDy;
+      const dSq = (liveBallPos.x - projX) ** 2 + (liveBallPos.y - projY) ** 2;
+
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestSegmentIdx = i;
+        bestProjX = projX;
+        bestProjY = projY;
+        projTravel = accumulatedLen + t * segLen;
+      }
+      accumulatedLen += segLen;
+    }
+
+    if (bestSegmentIdx < 0) return originalPath;
+
+    if (projTravel > st.maxTravel) st.maxTravel = projTravel;
+
+    // 明显偏离预测轨迹：预测已失真，直接终结
+    if (bestDistSq > 60 * 60 && movedDist > 40) {
+      st.completed = true;
+      return null;
+    }
+
+    if (Math.hypot(liveBallPos.x - endPt.x, liveBallPos.y - endPt.y) <= 6 ||
+        accumulatedLen - st.maxTravel <= 6) {
+      st.completed = true;
+      return null;
+    }
+
+    if (st.maxTravel <= 5) return originalPath;
+
+    // 方案 A + 单调前进锁：严格沿原冻结轨迹单向擦除，绝不回退重现
+    const trimmed = slicePolylineAtTravel(originalPath, st.maxTravel);
+    if (!trimmed) st.completed = true;
+    return trimmed;
   }
 
   /**
@@ -9357,9 +13823,9 @@
       if (!center) return null;
 
       let rPx = 0;
+      // 仅取 2 个正交方向估算屏幕半径，减少每帧 66% 的 3D 投影计算
       const dirs = [
-        [1, 0], [-1, 0], [0, 1], [0, -1],
-        [0.7071, 0.7071], [-0.7071, 0.7071], [0.7071, -0.7071], [-0.7071, -0.7071],
+        [1, 0], [0, 1],
       ];
       for (const [dx, dy] of dirs) {
         const edge = this.localScreen({
@@ -9447,36 +13913,6 @@
       ctx.restore();
     },
 
-    // 绘制母球停球点假想球 (淡蓝色实心线圈包裹 + 半透明填充)
-    drawGhostCueBall(worldPos, refPos) {
-      const ctx = this.ctx;
-      if (!ctx) return;
-
-      const steps = 36;
-      ctx.save();
-      ctx.fillStyle = CONFIG.ghostCueBallColor || 'rgba(96, 205, 255, 0.35)';
-      ctx.strokeStyle = CONFIG.cueCushionReboundColor || '#60cdff';
-      ctx.lineWidth = CONFIG.ghostBallStrokeWidthPx || 1.1;
-      ctx.beginPath();
-      let validPts = 0;
-      for (let i = 0; i < steps; i++) {
-        const theta = (i / steps) * Math.PI * 2;
-        const pt = this.localCloth({
-          x: worldPos.x + BALL_RADIUS_MM * Math.cos(theta),
-          y: worldPos.y + BALL_RADIUS_MM * Math.sin(theta),
-        }, refPos);
-        if (!pt || !this.isSafeProjectedPoint(pt)) { validPts = 0; break; }
-        if (validPts === 0) ctx.moveTo(pt.x, pt.y);
-        else ctx.lineTo(pt.x, pt.y);
-        validPts++;
-      }
-      if (validPts >= 3) {
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      }
-      ctx.restore();
-    },
 
     drawTopHudPill(text, accentColor) {
       if (!CONFIG.showHudPill || !text) {
@@ -9490,105 +13926,6 @@
 
     /* ---------- 核心瞄准线绘制（返回是否有效绘制，防止投影瞬时失败锁定空帧） ---------- */
 
-    // v1.9.10：冻结层只保留目标球吃库反弹线；白线、绿线、母球吃库线、落位线
-    // 不进入冻结层，停球后由静态层清除，避免旧线残留到下一杆。
-    drawRetainedLines(pred, options = {}) {
-      if (!pred || !this.ctx) return [];
-      const ctx = this.ctx;
-      const collected = [];
-      const showWhite = options.white !== false;
-      const showGreen = options.green !== false;
-      const showCueCushion = options.cueCushion !== false;
-      const showTargetRebound = options.targetRebound !== false;
-      const showCuePost = options.cuePost !== false;
-      const alpha = Number.isFinite(Number(CONFIG.retainedShotLineAlpha))
-        ? CONFIG.retainedShotLineAlpha
-        : 0.72;
-      const targetAlpha = Number.isFinite(Number(options.targetAlpha))
-        ? Number(options.targetAlpha)
-        : (Number.isFinite(Number(CONFIG.retainedTargetReboundAlpha))
-          ? CONFIG.retainedTargetReboundAlpha
-          : alpha);
-      const drawPath = (points, color, width, dash, alphaOverride) => {
-        if (!Array.isArray(points) || points.length < 2) return;
-        const proj = this.projectPolyline(points, pred.cue);
-        if (!proj || !proj.segments || proj.segments.length === 0) return;
-        ctx.save();
-        ctx.globalAlpha = Number.isFinite(Number(alphaOverride)) ? Number(alphaOverride) : alpha;
-        this.clipToTable(ctx, pred.tableBounds);
-        ctx.strokeStyle = color;
-        ctx.lineWidth = width;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.setLineDash(dash || []);
-        ctx.beginPath();
-        for (const seg of proj.segments) {
-          ctx.moveTo(seg[0].x, seg[0].y);
-          ctx.lineTo(seg[1].x, seg[1].y);
-          // v1.9.11：保留线的投影段也要进入遮挡挖洞集合，
-          // 否则旧目标球反弹线会直接压在母球/目标球/其他球上。
-          collected.push(seg);
-        }
-        ctx.stroke();
-        ctx.restore();
-      };
-
-      const t = pred.target || null;
-      // 白色母球瞄准线
-      if (showWhite && CONFIG.showCueLine && pred.cue) {
-        const end = (t && t.contact) || pred.noTargetEnd || (pred.railHit && pred.railHit.point);
-        if (end) drawPath([pred.cue, end], CONFIG.cueLineColor, CONFIG.cueLineWidthPx);
-      }
-      // 绿色目标球瞄准线
-      if (showGreen && CONFIG.showObjectLine && t && Array.isArray(t.objectPath) && t.objectPath.length >= 2) {
-        drawPath(t.objectPath, CONFIG.objectLineColor, CONFIG.objectLineWidthPx);
-      }
-      // 母球吃库反弹折线
-      if (showCueCushion && CONFIG.showCushionRebound && pred.cuePost && Array.isArray(pred.cuePost.cueCushionPaths)) {
-        const cPath = pred.cuePost.cueCushionPaths[0];
-        if (Array.isArray(cPath) && cPath.length >= 2) {
-          drawPath(cPath, CONFIG.cueCushionReboundColor || '#86cfff', CONFIG.cueCushionReboundWidthPx || 1.6);
-        }
-      }
-      // 目标球吃库反弹折线
-      const retainedTargetSegments = t ? getTargetReboundDisplaySegments(t) : null;
-      if (showTargetRebound && CONFIG.showObjectRebound && t && retainedTargetSegments) {
-        const boundX = Number(pred.tableBounds && pred.tableBounds.boundX) || CONFIG.railBoundX;
-        const boundY = Number(pred.tableBounds && pred.tableBounds.boundY) || CONFIG.railBoundY;
-        for (const seg of retainedTargetSegments) {
-          const p1 = seg && (seg.p1 || seg.from);
-          const p2 = seg && (seg.p2 || seg.to);
-          if (!p1 || !p2) continue;
-          // v1.9.11：裁剪边界和本次预测的运行时球心边界保持一致。
-          const clipped = clipSegmentToTableRect(p1, p2, boundX, boundY);
-          if (!clipped) continue;
-          let dash = [];
-          if (t.objectDir) {
-            const r = V.norm(V.sub(clipped.to, clipped.from));
-            const o = V.norm(t.objectDir);
-            if (r && o) {
-              const cross = Math.abs(o.x * r.y - o.y * r.x);
-              const dot = V.dot(o, r);
-              if (cross < 0.04 && dot < -0.7) dash = [5, 4];
-            }
-          }
-          const sampled = samplePolylineByDistance(
-            [clipped.from, clipped.to],
-            CONFIG.targetReboundSampleStepMm || 50
-          );
-          drawPath(sampled, CONFIG.cueCushionReboundColor || '#86cfff', CONFIG.objectLineWidthPx || 1.6, dash, targetAlpha);
-        }
-      }
-      // 母球落位预测线 / 碰后走位线
-      if (showCuePost && CONFIG.showCuePostTrajectory && Array.isArray(pred.cuePostTrajectory) && pred.cuePostTrajectory.length >= 2) {
-        drawPath(
-          pred.cuePostTrajectory,
-          CONFIG.cuePostTrajectoryColor || CONFIG.cueLineColor || 'rgba(255,255,255,0.95)',
-          CONFIG.cuePostTrajectoryWidthPx || 1.6
-        );
-      }
-      return collected;
-    },
 
     drawPrediction(pred, currentBalls = null, inMotion = false, retainedPred = null, options = {}) {
       const ctx = this.ctx;
@@ -9601,6 +13938,7 @@
         liveCueCushion: options.liveCueCushion !== false,
         liveTargetRebound: options.liveTargetRebound !== false,
         liveCuePost: options.liveCuePost !== false,
+        liveHitBalls: options.liveHitBalls !== false,
         frozenCueCushionPath: Array.isArray(options.frozenCueCushionPath) && options.frozenCueCushionPath.length >= 2
           ? options.frozenCueCushionPath
           : null,
@@ -9615,20 +13953,7 @@
       // v1.9.11：先建立本帧遮挡集合，冻结层的投影段也会被注册进来；
       // 后面的 maskOccludingBalls 才能同时对“上一杆旧线”做球体挖洞。
       const drawnSegments = [];
-      if (retainedPred && CONFIG.retainShotAssistLines) {
-        // 旧的冻结线先画在底层，当前瞄准线再画在上面；下一杆出杆时旧快照才被替换。
-        const retainedSegments = this.drawRetainedLines(retainedPred, {
-          white: lineOptions.retainedWhite,
-          green: lineOptions.retainedGreen,
-          cueCushion: lineOptions.retainedCueCushion,
-          targetRebound: lineOptions.retainedTargetRebound,
-          cuePost: lineOptions.retainedCuePost,
-          // 运动中这条冻结线就是本杆唯一的反弹预测，保持原亮度；
-          // 静态瞄准时才把它当“上一杆历史线”压低透明度。
-          targetAlpha: inMotion ? CONFIG.retainedShotLineAlpha : undefined,
-        }) || [];
-        for (const seg of retainedSegments) drawnSegments.push(seg);
-      }
+      void retainedPred;
       if (!pred) {
         hudPill.hide();
         return false;
@@ -9650,19 +13975,21 @@
         // 静态瞄准预览阶段：绝对直通保护！
         // 强制复位所有动态走位裁剪与终结状态，严防任何上一杆走位残留标记污染当前瞄准预览
         _cueLineCompleted = false;
+        _cueLineMaxTravel = 0;
+        _cueCushionCompleted = false;
+        _cueCushionEngaged = false;
+        _cueCushionMaxTravel = 0;
         _targetLineCompleted = false;
         _targetMaxTravel = 0;
         _targetReboundCompleted = false;
         _targetReboundEngaged = false;
         _targetReboundMaxTravel = 0;
-        _cueCushionCompleted = false;
-        _cueCushionEngaged = false;
-        _cueCushionMaxTravel = 0;
         _cuePostCompleted = false;
         _cuePostEngaged = false;
         _cuePostMaxTravel = 0;
         _trackedTargetBallId = null;
         _trackedTargetPos = null;
+        _hitBallMotionStates.clear();
       }
 
       // 提取母球与目标球的实时球位 (仅在出杆击球 inMotion === true 阶段才读取并用于击球走位动态擦除)
@@ -9737,6 +14064,52 @@
 
       let ghostPx = null;
       let hasProjected = drawnSegments.length > 0;
+
+      // 3.0) 【本杆所有因碰撞获得运动的球】橙色实线，粗细与母球落位预测线一致。
+      // 先于白色/绿色/蓝色辅助线绘制，保证已定颜色的主线始终压在最上层。
+      // 静态预览画全长；出杆后按每颗球实时位置单向擦除。
+      if (lineOptions.liveHitBalls && CONFIG.showHitBallTrajectory &&
+          Array.isArray(pred.hitBallTrajectories) && pred.hitBallTrajectories.length) {
+        const liveBallById = new Map();
+        if (Array.isArray(currentBalls)) {
+          for (const b of currentBalls) {
+            if (b && b.id != null) liveBallById.set(String(b.id), b);
+          }
+        }
+        for (let hbIdx = 0; hbIdx < pred.hitBallTrajectories.length; hbIdx++) {
+          const hb = pred.hitBallTrajectories[hbIdx];
+          if (!hb || !Array.isArray(hb.path) || hb.path.length < 2) continue;
+          let path = hb.path;
+          if (inMotion) {
+            const liveBall = hb.id != null ? liveBallById.get(String(hb.id)) : null;
+            const livePos = liveBall && !liveBall.potted ? extractBallPos(liveBall) : null;
+            path = trimHitBallPathFromLive(path, livePos, !liveBall || liveBall.potted === true, hb.id);
+          }
+          if (!Array.isArray(path) || path.length < 2) continue;
+          const sampled = samplePolylineByDistance(path, CONFIG.targetReboundSampleStepMm || 50);
+          const proj = this.projectPolyline(sampled, cueWorld);
+          if (!proj.segments.length) continue;
+
+          hasProjected = true;
+          const baseWidth = CONFIG.cuePostTrajectoryWidthPx || 1.6;
+          const strokeColor = hb.color || resolveHitBallColor(hb.kind, hbIdx);
+          ctx.save();
+          this.clipToTable(ctx, pred.tableBounds);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          for (const seg of proj.segments) {
+            ctx.moveTo(seg[0].x, seg[0].y);
+            ctx.lineTo(seg[1].x, seg[1].y);
+            drawnSegments.push(seg);
+          }
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = baseWidth;
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
 
       // 1) 母球瞄准线：静态预览全长绘制；出杆后随母球向前移动逐步擦除，撞击目标球瞬间完全消失
       if (lineOptions.liveWhite && CONFIG.showCueLine) {
@@ -9850,6 +14223,9 @@
           cPath = (pred.cuePost && Array.isArray(pred.cuePost.cueCushionPaths))
             ? pred.cuePost.cueCushionPaths[0]
             : null;
+        }
+        if (inMotion && Array.isArray(cPath) && cPath.length >= 2) {
+          cPath = trimCueCushionPathFromLive(cPath, liveCuePos);
         }
         if (Array.isArray(cPath) && cPath.length >= 2) {
           const cueCushionBounds = lineOptions.frozenCueCushionBounds || pred.tableBounds;
@@ -9990,9 +14366,8 @@
             hasProjected = true;
             ctx.save();
             this.clipToTable(ctx, pred.tableBounds);
-            ctx.globalAlpha = 0.62;
             ctx.strokeStyle = CONFIG.cuePostTrajectoryColor || CONFIG.cueLineColor || 'rgba(255, 255, 255, 0.95)';
-            ctx.lineWidth = Math.max(1.2, (CONFIG.cuePostTrajectoryWidthPx || 1.6) * 0.9);
+            ctx.lineWidth = CONFIG.cuePostTrajectoryWidthPx || 1.6;
             ctx.lineCap = 'round';
             ctx.lineJoin = 'round';
             ctx.setLineDash([]);
@@ -10016,8 +14391,10 @@
           : [{ pos: cueWorld }, t && t.ball && t.ball.pos ? { pos: t.ball.pos } : null].filter(Boolean));
       this.maskOccludingBalls(allBalls, drawnSegments, ghostPx);
 
-      // 5) 屏幕正上方切角与出杆状态信息浮标 (实时显示出杆加塞与力度，外框颜色动态变化)
-      if (CONFIG.showHudPill && currentEffPower > 0) {
+      // 5) 屏幕正上方切角与出杆状态信息浮标 (人机代打运行期间由 AutoPlayAI 独占顶部浮标，避免每帧显隐冲突闪烁)
+      if (typeof AutoPlayAI !== 'undefined' && AutoPlayAI && AutoPlayAI.running) {
+        // 保持 AutoPlayAI 的状态浮标稳定显示
+      } else if (CONFIG.showHudPill && currentEffPower > 0) {
         const effPower = currentEffPower;
         const tipText = formatTipEnglish(pred.tip || (pred.shot && pred.shot.tip));
         const potWarning = (effPower > 0 && pred.cuePottedWarning) ? ' · ⚠️母球摔袋' : '';
@@ -10030,10 +14407,9 @@
         } else if (t && t.pocket) {
           const cutDeg = Math.round(t.cutAngleDeg || 0);
           const isUnderpowered = effPower > 2 && Boolean(pred.insufficientPower);
-          const conf = isUnderpowered ? 0.25 : (t.pocket.confidence ?? 1);
-          const solid = !isUnderpowered && conf >= POCKET_SOLID_THRESHOLD;
+          const simConfirmedPot = Boolean(pred.enginePotted);
 
-          const ch = t.cushionHug || t.pocket.cushionHug || (t.ball && checkCushionHug(t.ball.pos, { boundX: CONFIG.railBoundX, boundY: CONFIG.railBoundY }));
+          const ch = t.cushionHug || t.pocket.cushionHug || (t.ball && checkCushionHug(t.ball.pos, pred.tableBounds || { boundX: CONFIG.railBoundX, boundY: CONFIG.railBoundY }));
           let hugPrefix = '';
           if (ch && ch.isTight) {
             hugPrefix = `📌贴库(${ch.edgeGap}mm) · `;
@@ -10044,16 +14420,17 @@
           }
 
           if (isUnderpowered) {
-            // 力度不足将目标球送入袋口时：使用警示橙红边框，将【力小推不到袋】放在最醒目首位
+            // 力度不足将目标球送入袋口时：使用红色告警边框，将【力小推不到袋】放在最醒目首位
             const recText = pred.recPower ? `需${pred.recPower}%, 当前${effPower}%` : `当前仅${effPower}%`;
             this.drawTopHudPill(
               `${hugPrefix}⚠️力小推不到袋 (${recText}) · ${t.pocket.label} · 切角 ${cutDeg}°${potWarning}`,
-              '#ff5500'
+              '#ff5555'
             );
           } else {
+            // v1.9.33：移除橙色过渡色；严格等待仿真预演确认进袋才亮绿色，未确认进袋保持普通白色
             const hudRingColor = (effPower > 0 && pred.cuePottedWarning)
               ? '#ff4444'
-              : (solid ? (CONFIG.pocketRingColor || '#00ff88') : (CONFIG.pocketEdgeColor || '#ff8c33'));
+              : (simConfirmedPot ? (CONFIG.pocketRingColor || '#00ff88') : 'rgba(255, 255, 255, 0.75)');
             this.drawTopHudPill(
               `${hugPrefix}${t.pocket.label} · 切角 ${cutDeg}° · 力度 ${effPower}% · ${tipText}${potWarning}`,
               hudRingColor
@@ -10061,16 +14438,21 @@
           }
         } else if (t && t.ball) {
           const cutDeg = Math.round(t.cutAngleDeg || 0);
-          const ch = t.cushionHug || (t.ball && checkCushionHug(t.ball.pos, { boundX: CONFIG.railBoundX, boundY: CONFIG.railBoundY }));
+          const simConfirmedPot = Boolean(pred.enginePotted);
+          const ch = t.cushionHug || (t.ball && checkCushionHug(t.ball.pos, pred.tableBounds || { boundX: CONFIG.railBoundX, boundY: CONFIG.railBoundY }));
           let hugPrefix = '';
           if (ch && ch.isTight) {
             hugPrefix = `📌贴库(${ch.edgeGap}mm) · `;
           } else if (ch && ch.isNear) {
             hugPrefix = `📐半贴库(${ch.edgeGap}mm) · `;
           }
+          const hudRingColor = (effPower > 0 && pred.cuePottedWarning)
+            ? '#ff4444'
+            : (simConfirmedPot ? (CONFIG.pocketRingColor || '#00ff88') : 'rgba(255, 255, 255, 0.75)');
+          const potTag = simConfirmedPot ? ' · 仿真可进袋' : '';
           this.drawTopHudPill(
-            `${hugPrefix}${kindLabel(t.ball.kind)} · 切角 ${cutDeg}° · 力度 ${effPower}% · ${tipText}${potWarning}`,
-            (effPower > 0 && pred.cuePottedWarning) ? '#ff4444' : 'rgba(255, 255, 255, 0.75)'
+            `${hugPrefix}${kindLabel(t.ball.kind)}${potTag} · 切角 ${cutDeg}° · 力度 ${effPower}% · ${tipText}${potWarning}`,
+            hudRingColor
           );
         } else if (pred.noTargetEnd) {
           const cushionName = pred.railHit ? getCushionLabel(pred.railHit.axis, pred.railHit.point) : '库边';
@@ -10184,10 +14566,6 @@
       } catch (_) {}
     },
 
-    savePanelPos(left, top) {
-      this.saveCirclePos(left, top);
-    },
-
     clampPanelIntoViewport() {
       if (!this.panel || !this.panel.isConnected) return;
       if (this.circleHidden) {
@@ -10299,6 +14677,10 @@
     build() {
       if (this._built && this.panel && this.panel.isConnected) return;
       this._built = false;
+      if (this._eventsAbort) {
+        try { this._eventsAbort.abort(); } catch (_) {}
+      }
+      this._eventsAbort = (typeof AbortController === 'function') ? new AbortController() : null;
       document.querySelectorAll('#snooker-aim-panel').forEach((el) => el.remove());
 
       this.panel = document.createElement('div');
@@ -10579,7 +14961,6 @@
       };
 
       stylePanelActionButton(dailyBtn, '2px 0 8px 0');
-      this.updateDailyChallengeBtn();
 
       dailyBtn.onclick = (e) => {
         e.stopPropagation();
@@ -10600,9 +14981,334 @@
         } catch (_) {}
         this.updateDailyChallengeBtn();
       };
-      this.updateDailyChallengeBtn();
       this.body.appendChild(dailyBtn);
       this.body.appendChild(dailyMsg);
+
+      // 【人机代打】一键接管球局按钮 (v1.9.35)
+      const autoPlayBtn = document.createElement('button');
+      autoPlayBtn.id = 'snooker-autoplay-btn';
+      autoPlayBtn.type = 'button';
+      stylePanelActionButton(autoPlayBtn, '0 0 8px 0');
+      this.autoPlayBtn = autoPlayBtn;
+
+      this.updateAutoPlayBtn = () => {
+        if (!this.autoPlayBtn) return;
+        const targetAi = (typeof resolveActiveAutoPlayAI === 'function') ? resolveActiveAutoPlayAI() : AutoPlayAI;
+        const active = Boolean(targetAi && targetAi.running);
+        if (active) {
+          this.autoPlayBtn.textContent = '⏹️ 停止人机代打';
+          this.autoPlayBtn.style.background = 'linear-gradient(135deg, #ff4d4f 0%, #ff7875 100%)';
+          this.autoPlayBtn.style.color = '#ffffff';
+          this.autoPlayBtn.style.boxShadow = '0 0 10px rgba(255, 77, 79, 0.5)';
+        } else {
+          this.autoPlayBtn.textContent = '🤖 人机代打';
+          this.autoPlayBtn.style.background = 'linear-gradient(135deg, #1b7fff 0%, #52b8ff 100%)';
+          this.autoPlayBtn.style.color = '#ffffff';
+          this.autoPlayBtn.style.boxShadow = '0 0 10px rgba(27, 127, 255, 0.45)';
+        }
+      };
+
+      autoPlayBtn.onclick = (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        try {
+          const targetAi = (typeof resolveActiveAutoPlayAI === 'function') ? resolveActiveAutoPlayAI() : AutoPlayAI;
+          if (targetAi && typeof targetAi.toggle === 'function') targetAi.toggle();
+        } catch (_) {}
+        this.updateAutoPlayBtn();
+      };
+      this.updateAutoPlayBtn();
+      this.body.appendChild(autoPlayBtn);
+
+      // 通用下拉选择行样式构建器 (v1.9.50)
+      const buildPanelSelectRow = (labelText, selectId, options) => {
+        const row = document.createElement('div');
+        row.style.cssText = [
+          'display: flex !important;',
+          'align-items: center !important;',
+          'justify-content: space-between !important;',
+          'gap: 6px !important;',
+          'width: 100% !important;',
+          'margin: 0 0 8px 0 !important;',
+          'box-sizing: border-box !important;',
+        ].join(' ');
+
+        const lbl = document.createElement('span');
+        lbl.textContent = labelText;
+        lbl.style.cssText = [
+          'font-size: 11.5px !important;',
+          'color: #d7e5dc !important;',
+          'white-space: nowrap !important;',
+          'flex-shrink: 0 !important;',
+          'user-select: none !important;',
+        ].join(' ');
+
+        const sel = document.createElement('select');
+        sel.id = selectId;
+        sel.style.cssText = [
+          'flex: 1 1 auto !important;',
+          'min-width: 0 !important;',
+          'max-width: 150px !important;',
+          'height: 26px !important;',
+          'padding: 0 6px !important;',
+          'border-radius: 6px !important;',
+          'border: 1px solid rgba(110, 175, 140, 0.42) !important;',
+          'background: #172721 !important;',
+          'color: #eef7f1 !important;',
+          'font-size: 11.5px !important;',
+          'line-height: 24px !important;',
+          'outline: none !important;',
+          'cursor: pointer !important;',
+          'box-sizing: border-box !important;',
+        ].join(' ');
+
+        const stopBubble = (e) => { e.stopPropagation(); };
+        sel.addEventListener('pointerdown', stopBubble);
+        sel.addEventListener('mousedown', stopBubble);
+        sel.addEventListener('click', stopBubble);
+
+        for (const optDef of options) {
+          const opt = document.createElement('option');
+          opt.value = optDef.value;
+          opt.textContent = optDef.label;
+          opt.style.background = '#172721';
+          opt.style.color = '#eef7f1';
+          sel.appendChild(opt);
+        }
+
+        row.appendChild(lbl);
+        row.appendChild(sel);
+        return { row, sel };
+      };
+
+      // 【人机对局档位下拉框】自动识别(实时档位) / 大师(2000mm) / 职业(4000mm) / 进阶(4000mm) / 新手(4000mm) (v1.9.50)
+      const TIER_SELECT_OPTIONS = [
+        { value: 'auto', label: '自动识别 (待探测)' },
+        { value: 'master', label: '大师 (2000mm)' },
+        { value: 'pro', label: '职业 (4000mm)' },
+        { value: 'intermediate', label: '进阶 (4000mm)' },
+        { value: 'novice', label: '新手 (4000mm)' },
+      ];
+      const TIER_LABEL_MAP = {
+        auto: '自动识别',
+        master: '大师 (2000mm)',
+        pro: '职业 (4000mm)',
+        intermediate: '进阶 (4000mm)',
+        novice: '新手 (4000mm)',
+      };
+      const tierControl = buildPanelSelectRow('人机对局档位：', 'snooker-autoplay-tier-select', TIER_SELECT_OPTIONS);
+      this.autoPlayTierBtn = tierControl.sel;
+
+      this.updateAutoPlayTierBtn = () => {
+        if (!this.autoPlayTierBtn) return;
+        const targetAi = (typeof resolveActiveAutoPlayAI === 'function') ? resolveActiveAutoPlayAI() : AutoPlayAI;
+        const pref = (targetAi && typeof targetAi.getAssistTierPreference === 'function')
+          ? targetAi.getAssistTierPreference()
+          : AutoPlayAI.getAssistTierPreference();
+
+        const autoOpt = this.autoPlayTierBtn.querySelector('option[value="auto"]');
+        if (autoOpt) {
+          let autoText = '自动识别 (待探测)';
+          try {
+            const st = readState();
+            const prof = (targetAi && typeof targetAi.resolveAssistProfile === 'function')
+              ? targetAi.resolveAssistProfile(st)
+              : AutoPlayAI.resolveAssistProfile(st);
+            if (prof && prof.label) {
+              autoText = prof.source === 'auto-detected'
+                ? `自动识别 (${prof.label})`
+                : (st ? `自动识别 (默认${prof.label})` : '自动识别 (待探测)');
+            }
+          } catch (_) {}
+          autoOpt.textContent = autoText;
+        }
+        if (this.autoPlayTierBtn.value !== pref) {
+          this.autoPlayTierBtn.value = pref;
+        }
+      };
+
+      tierControl.sel.addEventListener('change', (e) => {
+        e.stopPropagation();
+        try {
+          const chosen = tierControl.sel.value || 'auto';
+          const targetAi = (typeof resolveActiveAutoPlayAI === 'function') ? resolveActiveAutoPlayAI() : AutoPlayAI;
+          const next = (targetAi && typeof targetAi.setAssistTierPreference === 'function')
+            ? targetAi.setAssistTierPreference(chosen)
+            : AutoPlayAI.setAssistTierPreference(chosen);
+          if (targetAi !== AutoPlayAI) AutoPlayAI.setAssistTierPreference(next);
+          showToast(`人机对局档位已设为：${TIER_LABEL_MAP[next] || '自动识别'}`, 1700);
+        } catch (_) {}
+        this.updateAutoPlayTierBtn();
+      });
+      this.updateAutoPlayTierBtn();
+      this.body.appendChild(tierControl.row);
+
+      // 【拟人化平均出杆时间下拉框】标准(~12s) / 偏快(~9s) / 极速直出 (v1.9.50)
+      const HUMAN_SELECT_OPTIONS = [
+        { value: 'standard', label: '标准 (~12s)' },
+        { value: 'fast', label: '偏快 (~9s)' },
+        { value: 'off', label: '极速直出' },
+      ];
+      const HUMAN_TOAST_MAP = {
+        standard: '拟人化平均出杆时间已设为：标准 (~12s)',
+        fast: '拟人化平均出杆时间已设为：偏快 (~9s)',
+        off: '拟人化平均出杆时间已设为：极速直出',
+      };
+      const humanControl = buildPanelSelectRow('拟人化平均出杆时间：', 'snooker-autoplay-human-aim-select', HUMAN_SELECT_OPTIONS);
+      this.autoPlayHumanAimBtn = humanControl.sel;
+
+      this.updateHumanAimBtn = () => {
+        if (!this.autoPlayHumanAimBtn) return;
+        const targetAi = (typeof resolveActiveAutoPlayAI === 'function') ? resolveActiveAutoPlayAI() : AutoPlayAI;
+        const mode = (targetAi && typeof targetAi.getHumanAimMode === 'function')
+          ? targetAi.getHumanAimMode()
+          : AutoPlayAI.getHumanAimMode();
+        if (this.autoPlayHumanAimBtn.value !== mode) {
+          this.autoPlayHumanAimBtn.value = mode;
+        }
+      };
+
+      humanControl.sel.addEventListener('change', (e) => {
+        e.stopPropagation();
+        try {
+          const chosen = humanControl.sel.value || 'standard';
+          const targetAi = (typeof resolveActiveAutoPlayAI === 'function') ? resolveActiveAutoPlayAI() : AutoPlayAI;
+          const next = (targetAi && typeof targetAi.setHumanAimMode === 'function')
+            ? targetAi.setHumanAimMode(chosen)
+            : AutoPlayAI.setHumanAimMode(chosen);
+          if (targetAi !== AutoPlayAI) AutoPlayAI.setHumanAimMode(next);
+          showToast(HUMAN_TOAST_MAP[next] || HUMAN_TOAST_MAP.standard, 1700);
+        } catch (_) {}
+        this.updateHumanAimBtn();
+      });
+      this.updateHumanAimBtn();
+      this.body.appendChild(humanControl.row);
+
+      // 【147 满分围黑模式开关】默认关闭，开启后在球数允许时锁定围黑冲刺 147 (v1.9.53)
+      const mode147Btn = document.createElement('button');
+      mode147Btn.id = 'snooker-autoplay-mode147-btn';
+      mode147Btn.type = 'button';
+      stylePanelActionButton(mode147Btn, '0 0 8px 0');
+      mode147Btn.style.setProperty('padding', '6px 8px', 'important');
+      mode147Btn.style.setProperty('font-size', '11.5px', 'important');
+      this.autoPlayMode147Btn = mode147Btn;
+
+      this.updateMode147Btn = () => {
+        if (!this.autoPlayMode147Btn) return;
+        const targetAi = (typeof resolveActiveAutoPlayAI === 'function') ? resolveActiveAutoPlayAI() : AutoPlayAI;
+        const on = (targetAi && typeof targetAi.isMode147Enabled === 'function')
+          ? targetAi.isMode147Enabled()
+          : AutoPlayAI.isMode147Enabled();
+        if (on) {
+          this.autoPlayMode147Btn.textContent = '🏆 147 满分模式：开';
+          this.autoPlayMode147Btn.style.setProperty('background', 'linear-gradient(135deg, #c47d00 0%, #f0b429 100%)', 'important');
+          this.autoPlayMode147Btn.style.setProperty('color', '#1a1200', 'important');
+          this.autoPlayMode147Btn.style.setProperty('box-shadow', '0 0 10px rgba(240, 180, 41, 0.45)', 'important');
+        } else {
+          this.autoPlayMode147Btn.textContent = '🏆 147 满分模式：关';
+          this.autoPlayMode147Btn.style.setProperty('background', 'linear-gradient(135deg, #2d3d36 0%, #3e544a 100%)', 'important');
+          this.autoPlayMode147Btn.style.setProperty('color', '#dce8e0', 'important');
+          this.autoPlayMode147Btn.style.setProperty('box-shadow', 'none', 'important');
+        }
+      };
+
+      mode147Btn.onclick = (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        try {
+          const targetAi = (typeof resolveActiveAutoPlayAI === 'function') ? resolveActiveAutoPlayAI() : AutoPlayAI;
+          const next = (targetAi && typeof targetAi.toggleMode147Enabled === 'function')
+            ? targetAi.toggleMode147Enabled()
+            : AutoPlayAI.toggleMode147Enabled();
+          if (targetAi !== AutoPlayAI) AutoPlayAI.setMode147Enabled(next);
+          showToast(next ? '🏆 已开启 147 满分模式：优先围黑冲刺 147' : '已关闭 147 满分模式（恢复常规清台）', 1800);
+        } catch (_) {}
+        this.updateMode147Btn();
+      };
+      this.updateMode147Btn();
+      this.body.appendChild(mode147Btn);
+
+      // 【击球与 AI 决策记录】记录开关 + 导出 JSON 按钮 (v1.9.40)
+      const recRow = document.createElement('div');
+      recRow.style.cssText = [
+        'display: flex !important;',
+        'gap: 6px !important;',
+        'width: 100% !important;',
+        'margin: 0 0 8px 0 !important;',
+        'box-sizing: border-box !important;',
+      ].join(' ');
+
+      const recToggleBtn = document.createElement('button');
+      recToggleBtn.id = 'snooker-record-toggle-btn';
+      recToggleBtn.type = 'button';
+      stylePanelActionButton(recToggleBtn, '0');
+      recToggleBtn.style.setProperty('flex', '1.2', 'important');
+      recToggleBtn.style.setProperty('padding', '7px 6px', 'important');
+      recToggleBtn.style.setProperty('font-size', '11.5px', 'important');
+      this.recToggleBtn = recToggleBtn;
+
+      const recExportBtn = document.createElement('button');
+      recExportBtn.id = 'snooker-record-export-btn';
+      recExportBtn.type = 'button';
+      stylePanelActionButton(recExportBtn, '0');
+      recExportBtn.style.setProperty('flex', '1', 'important');
+      recExportBtn.style.setProperty('padding', '7px 6px', 'important');
+      recExportBtn.style.setProperty('font-size', '11.5px', 'important');
+      this.recExportBtn = recExportBtn;
+
+      this.updateRecorderBtns = () => {
+        const rec = (typeof resolveActiveShotRecorder === 'function') ? resolveActiveShotRecorder() : ShotRecorder;
+        const isRec = Boolean(rec && rec.recording);
+        const count = (rec && Array.isArray(rec.records)) ? rec.records.length : 0;
+        if (this.recToggleBtn) {
+          if (isRec) {
+            this.recToggleBtn.textContent = `⏹️ 停止记录(${count})`;
+            this.recToggleBtn.style.setProperty('background', 'linear-gradient(135deg, #ff4d4f 0%, #ff7875 100%)', 'important');
+            this.recToggleBtn.style.setProperty('color', '#ffffff', 'important');
+            this.recToggleBtn.style.setProperty('box-shadow', '0 0 10px rgba(255, 77, 79, 0.5)', 'important');
+          } else {
+            this.recToggleBtn.textContent = count > 0 ? `⏺️ 继续记录(${count})` : '⏺️ 开始记录';
+            this.recToggleBtn.style.setProperty('background', 'linear-gradient(135deg, #3a4f44 0%, #527060 100%)', 'important');
+            this.recToggleBtn.style.setProperty('color', '#f0f4ee', 'important');
+            this.recToggleBtn.style.setProperty('box-shadow', 'none', 'important');
+          }
+        }
+        if (this.recExportBtn) {
+          this.recExportBtn.textContent = `💾 导出记录(${count})`;
+          if (count > 0) {
+            this.recExportBtn.style.setProperty('background', 'linear-gradient(135deg, #d98200 0%, #ffad33 100%)', 'important');
+            this.recExportBtn.style.setProperty('color', '#081726', 'important');
+            this.recExportBtn.style.setProperty('box-shadow', '0 0 8px rgba(255, 173, 51, 0.45)', 'important');
+          } else {
+            this.recExportBtn.style.setProperty('background', 'rgba(255, 255, 255, 0.14)', 'important');
+            this.recExportBtn.style.setProperty('color', '#9cb09b', 'important');
+            this.recExportBtn.style.setProperty('box-shadow', 'none', 'important');
+          }
+        }
+      };
+
+      recToggleBtn.onclick = (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        try {
+          const rec = (typeof resolveActiveShotRecorder === 'function') ? resolveActiveShotRecorder() : ShotRecorder;
+          if (rec && typeof rec.toggle === 'function') rec.toggle();
+        } catch (_) {}
+        this.updateRecorderBtns();
+      };
+      recExportBtn.onclick = (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        try {
+          const rec = (typeof resolveActiveShotRecorder === 'function') ? resolveActiveShotRecorder() : ShotRecorder;
+          if (rec && typeof rec.exportJson === 'function') rec.exportJson();
+        } catch (_) {}
+        this.updateRecorderBtns();
+      };
+
+      recRow.append(recToggleBtn, recExportBtn);
+      this.body.appendChild(recRow);
+      this.updateRecorderBtns();
 
       // 一键全选/全不选：创建后统一放到所有动作按钮最下方
       const allBtn = document.createElement('button');
@@ -10706,8 +15412,7 @@
       row('物理引擎母球走位预测弧线', 'showCuePostTrajectory');
       row('母球吃库反弹折线', 'showCushionRebound');
       row('目标球吃库反弹折线', 'showObjectRebound');
-
-
+      row('二次碰撞球轨迹（按球色显示）', 'showHitBallTrajectory');
       row('信息浮标', 'showHudPill');
       row('出杆力度锁定', 'powerLockEnabled');
       row('调试信息', 'showDebug');
@@ -10733,7 +15438,8 @@
       this._built = true;
 
       if (window.visualViewport) {
-        window.visualViewport.addEventListener('resize', () => this.clampPanelIntoViewport(), { passive: true });
+        const vvOpts = this._eventsAbort ? { passive: true, signal: this._eventsAbort.signal } : { passive: true };
+        window.visualViewport.addEventListener('resize', () => this.clampPanelIntoViewport(), vvOpts);
       }
 
       let initialCollapsed = true;
@@ -10856,6 +15562,7 @@
         }, 300);
       });
 
+      const winSignal = this._eventsAbort ? this._eventsAbort.signal : undefined;
       window.addEventListener('pointermove', (e) => {
         if (!isPointerDown) return;
         const dx = e.clientX - startX;
@@ -10893,7 +15600,7 @@
         this.panel.style.top = newTop + 'px';
         this.panel.style.right = 'auto';
         this.panel.style.bottom = 'auto';
-      });
+      }, winSignal ? { signal: winSignal } : undefined);
 
       const onPointerUp = (e) => {
         if (!isPointerDown) return;
@@ -10944,18 +15651,14 @@
         }
       };
 
-      window.addEventListener('pointerup', onPointerUp, true);
-      window.addEventListener('pointercancel', onPointerUp, true);
+      const upOpts = winSignal ? { capture: true, signal: winSignal } : true;
+      window.addEventListener('pointerup', onPointerUp, upOpts);
+      window.addEventListener('pointercancel', onPointerUp, upOpts);
     },
 
     setCollapsed(collapsed) {
       this.collapsed = Boolean(collapsed);
       const c = this.collapsed;
-
-      if (!c && this._plusExpandTimer) {
-        clearTimeout(this._plusExpandTimer);
-        this._plusExpandTimer = null;
-      }
 
       if (this.circleHidden) {
         if (this.panel) {
@@ -11198,6 +15901,38 @@
   let _lastFrameCleanTime = 0;
   let _nonTableFrames = 0;
 
+  // 统一收拢击球生命周期状态清理，避免在离开球桌/停球/超时恢复等多处漏清
+  function resetShotLifecycle({ clearAimCache = false, clearRenderKey = false, clearRetained = true, clearPowerFallbacks = false, stateForBaseline = null } = {}) {
+    _shotMotionLocked = false;
+    _wasInShot = false;
+    _lastShotPred = null;
+    _lastCueCushionPred = null;
+    _shotHiddenSince = 0;
+    if (clearRetained) {
+      clearRetainedShotPrediction();
+    } else {
+      _retainedCueCushionPath = null;
+      _retainedCueCushionBounds = null;
+    }
+    resetTargetMotionState();
+    resetCueMotionState();
+    if (clearAimCache) {
+      _lastGeomPred = null;
+      _lastGeomKey = null;
+      _lastFullPred = null;
+    }
+    if (clearRenderKey) {
+      _lastRenderKey = null;
+    }
+    if (stateForBaseline) {
+      _settledRawPower = resolveSettledPowerBaseline(stateForBaseline);
+    }
+    if (clearPowerFallbacks) {
+      resetShotPowerFallbacks();
+      powerLock.endAutoShotBypass();
+    }
+  }
+
   function frame() {
     try {
       ensureUiBuilt();
@@ -11237,17 +15972,17 @@
       const hasCanvas = Boolean(projection.canvas && isCanvasActuallyVisible(projection.canvas));
       const rawState = hasCanvas ? extractRawState() : null;
       const isPlayable = isPlayableTableState(rawState);
-      // 大厅主界面 DOM 判定优先级最高，即使残留对局状态也强制按大厅处理
+      // v1.9.50：大厅主界面与可见大厅菜单判定优先于残留的 isPlayable，杜绝返回大厅后旧 threeGame 状态继续画线
       const lobbyHome = isLobbyHomeScreen();
-      const dailyAutoActive = isDailyChallengeAutoActive();
-      const inLobby = lobbyHome ? true : (isPlayable ? false : isLobbyMenuVisible());
+      const lobbyMenu = lobbyHome ? true : isLobbyMenuVisible();
+      const inLobby = lobbyHome || lobbyMenu;
       const isSettlement = (inLobby || isPlayable) ? false : isSettlementOrGameOverScreen(rawState);
       const isLoading = (inLobby || isPlayable || isSettlement) ? false : isLoadingScreen(rawState);
       const inLobbyOrSettlementOrLoading = inLobby || isSettlement || isLoading;
 
-      // 力度锁定滑动条只跟随开关显示；大厅主界面与每日挑战自动化进行中强制隐藏。
+      // 力度锁定滑动条：仅勾选锁定且处于练球房 / 好友对战 / 排名赛（或未在自动化的每日挑战房）时显示。
       try {
-        powerLock.updateVisibility(!lobbyHome && !dailyAutoActive);
+        powerLock.updateVisibility(!lobbyHome, detectCurrentRoomMode(rawState));
       } catch (_) {}
 
       // 【每日挑战全自动 v1.7.11】每帧驱动：进房免点击开局 / 清台领取 / 状态机推进
@@ -11270,13 +16005,14 @@
 
       const state = (hasCanvas && (!inLobbyOrSettlementOrLoading || _shotMotionLocked)) ? rawState : null;
 
-      if ((!hasCanvas || !state || inLobbyOrSettlementOrLoading) && (!_shotMotionLocked || lobbyHome)) {
+      if ((!hasCanvas || !state || inLobbyOrSettlementOrLoading) && (!_shotMotionLocked || inLobby)) {
         _nonTableFrames++;
         if (overlay.canvas) {
           overlay.clear();
-          if (!hasCanvas) overlay.destroy();
+          if (!hasCanvas || inLobby) overlay.destroy();
         }
-        // 核心修复 (v1.7.5)：离开球桌、处于大厅或结算时，立即隐藏并销毁信息浮标，彻底清除跨文档幽灵浮标
+        if (inLobby) cleanAllOrphanOverlays(false);
+        // 核心修复：离开球桌、处于大厅或结算时，立即隐藏并销毁信息浮标与孤儿叠加画布
         hudPill.hide();
         hudPill.destroy();
         cleanAllOrphanHudPills(false);
@@ -11294,6 +16030,9 @@
         resetTurnPowerState();
         if (DailyChallengeEngine.running && _nonTableFrames > 25) {
           DailyChallengeEngine.stop('离开球桌或对局结束，已退出自动化击球');
+        }
+        if (typeof AutoPlayAI !== 'undefined' && AutoPlayAI && AutoPlayAI.running && _nonTableFrames > 25) {
+          AutoPlayAI.stop('离开球桌或对局结束，已停止人机代打');
         }
 
         let waitReason = '辅助脚本已就绪 · 待进入球桌';
@@ -11347,7 +16086,6 @@
       if (shot || (_wasInShot && !still) || _shotMotionLocked) {
         // 出杆运动阶段持续清空“本杆蓄力”状态；必须在 buildShotSnapshotPrediction 之前重置，
         // 否则上一杆停球基准会把本杆真实力度 gate 成 0，导致冻结快照按 0% 推演。
-        _turnPowerActive = false;
         _turnHasInteracted = false;
         _settledRawPower = null;
 
@@ -11372,15 +16110,78 @@
           const asStruck = runAsStruckCueReview(state, _prevStaticBallsSnapshot);
           if (asStruck && _retainedShotPred) {
             const contactPt = _retainedShotPred.target && _retainedShotPred.target.contact;
-            _retainedShotPred.cuePostTrajectory = contactPt
+            const mergedCue = contactPt
               ? [{ x: contactPt.x, y: contactPt.y }, ...asStruck.cuePath]
-              : asStruck.cuePath;
-            _retainedShotPred.cuePostTailTrajectory = asStruck.cueTail || null;
+              : asStruck.cuePath.slice();
+            if (Array.isArray(asStruck.cueTail) && asStruck.cueTail.length >= 2) {
+              for (const q of asStruck.cueTail) {
+                const prev = mergedCue[mergedCue.length - 1];
+                if (!prev || Math.hypot(q.x - prev.x, q.y - prev.y) > 0.5) mergedCue.push({ x: q.x, y: q.y });
+              }
+            }
+            _retainedShotPred.cuePostTrajectory = mergedCue;
+            _retainedShotPred.cuePostTailTrajectory = null;
             _retainedShotPred.cueRestPos = asStruck.restPos;
             _retainedShotPred.cuePostMethod = asStruck.fromLive ? 'as-struck-live' : 'as-struck';
             _retainedShotPred.power = asStruck.power;
             _retainedShotPred.shot = { ...(_retainedShotPred.shot || {}), power: asStruck.power };
             _retainedShotPred.tip = asStruck.tip;
+
+            // 同步更新橙色被撞球轨迹，消除出杆瞬间手抖/力度覆盖导致的偏移
+            if (CONFIG.showHitBallTrajectory && Array.isArray(asStruck.movedBallPaths)) {
+              const targetIdStr = _retainedShotPred.target && _retainedShotPred.target.ball && _retainedShotPred.target.ball.id != null
+                ? String(_retainedShotPred.target.ball.id) : null;
+              const maxCfg = Number(CONFIG.hitBallMaxCount);
+              const maxHitBalls = Number.isFinite(maxCfg) && maxCfg > 0 ? Math.min(maxCfg, 24) : 24;
+              const hitList = [];
+              for (const hb of asStruck.movedBallPaths) {
+                if (!hb || hb.id == null || !Array.isArray(hb.path)) continue;
+                if (targetIdStr && String(hb.id) === targetIdStr) continue;
+                const path = hb.path
+                  .filter((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y))
+                  .map((p) => ({ x: p.x, y: p.y }));
+                if (path.length < 2) continue;
+                const matchedObj = (state && Array.isArray(state.balls))
+                  ? state.balls.find((b) => b && String(b.id) === String(hb.id)) : null;
+                const ballKind = hb.kind || (matchedObj && matchedObj.kind) || null;
+                hitList.push({ id: hb.id, kind: ballKind, potted: Boolean(hb.potted), color: resolveHitBallColor(ballKind, hitList.length), path });
+                if (hitList.length >= maxHitBalls) break;
+              }
+              _retainedShotPred.hitBallTrajectories = hitList;
+            }
+
+            // 同步更新目标球吃库反弹段
+            if (_retainedShotPred.target && !_retainedShotPred.target.pocket &&
+                asStruck.targetId != null && _retainedShotPred.target.ball &&
+                String(asStruck.targetId) === String(_retainedShotPred.target.ball.id)) {
+              const joinPt = _retainedShotPred.target.objectEnd;
+              let rbPts = null;
+              if (Array.isArray(asStruck.targetPathAfterRail) && asStruck.targetPathAfterRail.length >= 1 && joinPt) {
+                rbPts = [{ x: joinPt.x, y: joinPt.y }];
+                for (const p of asStruck.targetPathAfterRail) {
+                  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+                  const last = rbPts[rbPts.length - 1];
+                  if (last && Math.hypot(p.x - last.x, p.y - last.y) < 0.5) continue;
+                  rbPts.push({ x: p.x, y: p.y });
+                }
+                if (rbPts.length < 2) rbPts = null;
+              }
+              if (!rbPts && joinPt && Array.isArray(asStruck.targetPath)) {
+                rbPts = sliceEngineReboundPath(asStruck.targetPath, joinPt);
+              }
+              if (rbPts && rbPts.length >= 2) {
+                const sampledRb = samplePolylineByDistance(rbPts, CONFIG.targetReboundSampleStepMm || 50);
+                const rbSegs = [];
+                for (let i = 0; i < sampledRb.length - 1; i++) {
+                  rbSegs.push({ from: { x: sampledRb[i].x, y: sampledRb[i].y }, to: { x: sampledRb[i + 1].x, y: sampledRb[i + 1].y }, axis: null });
+                }
+                if (rbSegs.length) {
+                  _retainedShotPred.target.reboundSegments = rbSegs;
+                  _retainedShotPred.target.reboundDisplaySegments = rbSegs;
+                  _retainedShotPred.target.reboundRestPoint = rbPts[rbPts.length - 1];
+                }
+              }
+            }
           }
           // v1.9.12：母球吃库反弹折线同样在出杆这一帧定格；
           // 若快照为空则退回本杆实际来源，绝不使用之后重新预测的路径。
@@ -11396,6 +16197,7 @@
             ? retainedPower
             : (Number.isFinite(fallbackShotPower) && fallbackShotPower > 2 ? fallbackShotPower : null);
           if (gatePower != null) _lastShotPowerForTurn = clamp(gatePower, 0, 100);
+          try { ShotRecorder.onShotStarted(state, _retainedShotPred || retainedSource); } catch (_) {}
         }
         if (!_shotHiddenSince) _shotHiddenSince = performance.now();
         const now = performance.now();
@@ -11406,43 +16208,27 @@
         const shotGraceActive = _shotHiddenSince > 0 && (now - _shotHiddenSince) < 120;
 
         if (still && !shotGraceActive) {
-          // v1.9.13：全台完全停球即结束本轮快照生命周期。
-          // 上一版的“目标球吃库线保留到下一杆”会让蓝色虚影停在台面，
-          // 与母球吃库线同色时尤其容易被看成未清除；现在统一丢弃全部冻结线，
-          // 静态层只绘制当前瞄准方向的实时预测。
-          _shotMotionLocked = false;
-          _wasInShot = false;
-          _lastShotPred = null;
-          _lastCueCushionPred = null;
-          clearRetainedShotPrediction();
-          // 强制丢弃可能还停留在出杆前的几何缓存，避免静态层复用旧 cuePost。
-          _lastGeomPred = null;
-          _lastGeomKey = null;
-          _lastFullPred = null;
-          _shotHiddenSince = 0;
-          resetTargetMotionState();
-          resetCueMotionState();
-          _lastRenderKey = null;
-          _settledRawPower = resolveSettledPowerBaseline(state);
-          // 本杆已结束：清掉上一杆的力度兜底，下一杆必须重新观测/重建。
-          resetShotPowerFallbacks();
-          powerLock.endAutoShotBypass();
+          try { ShotRecorder.onShotSettled(state); } catch (_) {}
+          // 全台完全停球即结束本轮快照生命周期，清空全部冻结线与旧缓存
+          resetShotLifecycle({
+            clearAimCache: true,
+            clearRenderKey: true,
+            clearRetained: true,
+            clearPowerFallbacks: true,
+            stateForBaseline: state,
+          });
         } else {
           // 只要有任何球（尤其是母球）还在运动，强制保持锁定！
           _shotMotionLocked = true;
           if (autoRecover) {
-            _shotMotionLocked = false;
-            _wasInShot = false;
-            _lastShotPred = null;
-            _lastCueCushionPred = null;
-            clearRetainedShotPrediction();
-            _shotHiddenSince = 0;
-            resetTargetMotionState();
-            resetCueMotionState();
+            resetShotLifecycle({
+              clearAimCache: true,
+              clearRenderKey: true,
+              clearRetained: true,
+              clearPowerFallbacks: true,
+              stateForBaseline: state,
+            });
             overlay.clear();
-            _settledRawPower = resolveSettledPowerBaseline(state);
-            resetShotPowerFallbacks();
-            powerLock.endAutoShotBypass();
           } else if (!forceShow) {
             // v1.9.10：白线/绿线继续实时擦除；母球吃库线与落位线整条保留；
             // 目标球吃库反弹线只画冻结快照。
@@ -11451,7 +16237,7 @@
               overlay.drawPrediction(
                 predToDraw,
                 state?.balls,
-                true /* inMotion: 白/绿线实时擦除；母球吃库线与落位线整条保留 */,
+                true /* inMotion: 白/绿线、白色落位线、目标球反弹线实时擦除 */,
                 _retainedShotPred && CONFIG.retainShotAssistLines ? _retainedShotPred : predToDraw,
                 {
                   liveWhite: true,
@@ -11470,7 +16256,9 @@
                   retainedCuePost: false,
                 }
               );
-              if (DailyChallengeEngine.running) {
+              if (typeof AutoPlayAI !== 'undefined' && AutoPlayAI && AutoPlayAI.running) {
+                hudPill.show(AutoPlayAI.statusText || '🤖 人机代打进行中...', '#52b8ff');
+              } else if (DailyChallengeEngine.running) {
                 hudPill.show('🤖 自动化击球进行中 · 目标球走位中...', '#00ff88');
               } else {
                 const effPower = Math.max(0, Math.round(Number(predToDraw.shot?.power ?? predToDraw.power ?? 0)));
@@ -11483,44 +16271,40 @@
             }
             ui.updateDebug(predToDraw, true, '击球走位进行中...');
             DailyChallengeEngine.onFrame(state, shot, still);
+            if (typeof AutoPlayAI !== 'undefined' && AutoPlayAI) AutoPlayAI.onFrame(state, shot, still);
             scheduleNextFrame(false);
             return;
           }
         }
       } else {
         if (_wasInShot) {
-          _wasInShot = false;
-          _shotMotionLocked = false;
-          _lastShotPred = null;
-          _lastCueCushionPred = null;
-          _retainedCueCushionPath = null;
-          _retainedCueCushionBounds = null;
-          resetTargetMotionState();
-          resetCueMotionState();
-          _lastRenderKey = null;
-          // 弃用本杆的动态预测缓存；下一杆静态帧必须按新的门槛力度重新预测，
-          // 不能复用带上一杆力度的 _lastFullPred / _lastGeomPred。
-          _lastGeomPred = null;
-          _lastGeomKey = null;
-          _lastFullPred = null;
-          // 不清理 _retainedShotPred，也不 overlay.clear()：仅目标球吃库线冻结保留到下一杆。
-          // 白线、绿线、母球吃库线、落位线不再从冻结层绘制，全台停球后即消失。
-          _turnPowerActive = false;
+          try { ShotRecorder.onShotSettled(state); } catch (_) {}
           _turnHasInteracted = false;
-          _settledRawPower = resolveSettledPowerBaseline(state);
-          // 本杆已结束：清掉上一杆的力度兜底，下一杆必须重新观测/重建。
-          resetShotPowerFallbacks();
-          powerLock.endAutoShotBypass();
+          resetShotLifecycle({
+            clearAimCache: true,
+            clearRenderKey: true,
+            clearRetained: true,
+            clearPowerFallbacks: true,
+            stateForBaseline: state,
+          });
         }
         _shotHiddenSince = 0;
       }
 
       DailyChallengeEngine.onFrame(state, shot, still);
+      if (typeof AutoPlayAI !== 'undefined' && AutoPlayAI) {
+        AutoPlayAI.onFrame(state, shot, still);
+        if (AutoPlayAI.running && AutoPlayAI.statusText) {
+          hudPill.show(AutoPlayAI.statusText, '#52b8ff');
+        }
+      }
 
       const keys = buildStateKeys(state);
       if (!keys) {
         if (overlay.canvas) overlay.clear();
-        hudPill.hide();
+        if (!(typeof AutoPlayAI !== 'undefined' && AutoPlayAI && AutoPlayAI.running)) {
+          hudPill.hide();
+        }
         _lastRenderKey = null;
         scheduleNextFrame(false);
         return;
@@ -11560,7 +16344,7 @@
           liveWhite: true,
           liveGreen: true,
           liveCueCushion: true,
-          // 当前瞄准的反弹线始终实时绘制；旧线由 retainedTargetRebound 单独以低 alpha 保留。
+          // 当前瞄准的反弹线始终实时绘制；上一杆的目标球反弹线不再保留
           liveTargetRebound: true,
           liveCuePost: true,
           retainedWhite: false,
@@ -11650,6 +16434,21 @@
       try { installDailyEntryHook(); } catch (_) {}
       try { if (typeof DailyRunner !== 'undefined' && DailyRunner) DailyRunner.init(); } catch (_) {}
     }
+    const handleRouteReturnCleanup = () => {
+      _lobbyHomeCheckTime = 0;
+      _lobbyCheckTime = 0;
+      if (isLobbyHomeScreen() || isLobbyMenuVisible()) {
+        if (overlay && overlay.canvas) overlay.destroy();
+        cleanAllOrphanOverlays(false);
+        if (typeof hudPill !== 'undefined') { hudPill.hide(); hudPill.destroy(); }
+        cleanAllOrphanHudPills(false);
+      }
+    };
+    try {
+      window.addEventListener('popstate', handleRouteReturnCleanup, true);
+      window.addEventListener('hashchange', handleRouteReturnCleanup, true);
+    } catch (_) {}
+
     pollCoreNamespace();
     loadToggles();
     ensureUiBuilt();
@@ -11658,11 +16457,6 @@
       engineSim.load();
     } catch (_) {}
     startLoop();
-
-    setInterval(() => {
-      ensureUiBuilt();
-      removeUiFromOtherFrames();
-    }, 1500);
   }
 
   /* ================================================================== */
@@ -11708,6 +16502,8 @@
       applyCutInducedThrow,
       snapToPerfectPot,
       triggerFullPowerStrike,
+      ShotRecorder,
+      AutoPlayAI,
       DailyChallengeEngine,
       DailyRunner,
       detectDailyChallengeRoom,
@@ -11746,7 +16542,6 @@
       hudPill,
       overlay,
       projection,
-      NativeWorkerBridge,
       FALLBACK_POCKETS,
     };
   } catch (_) {}
